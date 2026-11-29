@@ -49,6 +49,61 @@ modguard help [command]                   Show help for modguard or a subcommand
 
 Explicit CLI flags (`--forbid-layer`, `--only-import-in`, `--forbid-call`, `--allow-env`, `--forbid-env`, etc.) are always enforced whenever passed, regardless of `--level`. All list/rule flags accept both repeated flags (`--allow-env A --allow-env B`) and comma-separated values (`--allow-env A,B`), and flags may appear before or after directory arguments.
 
+### Flags Reference
+
+Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
+
+#### `modguard check [flags] [dir ...]`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--level <level>` | `standard` | Strictness level: `relaxed`, `standard`, or `strict` |
+| `--allow-import <prefix>` | — | Repo module prefix allowed to be imported *(repeatable / CSV)* |
+| `--forbid-import <prefix>` | — | Extra forbidden import prefix in non-test files *(repeatable / CSV)* |
+| `--only-import-in <pkgPrefix=dirPrefix>` | — | Restrict an import prefix to a specific module-local directory *(repeatable / CSV)* |
+| `--forbid-layer <fromDir:toDir>` | — | Forbid internal layer imports from `fromDir` to `toDir` *(repeatable / CSV)* |
+| `--forbid-call <name>` | — | Forbidden direct selector function/method name in non-test files *(repeatable / CSV)* |
+| `--allow-env <KEY>` | — | Exact allowlist of `os.Getenv`/`os.LookupEnv` keys in non-test files; requires string literal keys and forbids `os.Environ()` *(repeatable / CSV)* |
+| `--forbid-env` | `false` | Forbid all `os.Getenv`, `os.LookupEnv`, and `os.Environ` calls in non-test files |
+| `--allow-internal-in <dirPrefix>` | — | Module-local directory prefix exempted from `api/no-internal-leak` *(repeatable / CSV)* |
+| `--exclude-dir-test <dir:pkgPattern>` | — | Extra out-of-repo standalone test after removing `dir` *(repeatable / CSV)* |
+| `--skip-standalone` | `false` | Skip out-of-repo standalone export tests at `strict` level |
+| `--with-tools` | `false` | Also run `gofmt` and `go vet` |
+| `--all-tools` | `false` | Run `gofmt`, `go vet`, `gci`, `staticcheck`, and `deadcode` using verified pinned versions |
+| `--security` | `false` | Run `govulncheck` and `gosec` using verified pinned versions |
+| `--gci <spec>` | `""` | Run `gci` import-order check (`auto`, binary in `PATH`, or `pkg@version`) |
+| `--staticcheck <spec>` | `""` | Run `staticcheck -checks=all ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
+| `--deadcode <spec>` | `""` | Run `deadcode ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
+| `--govulncheck <spec>` | `""` | Run `govulncheck ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
+| `--gosec <spec>` | `""` | Run `gosec -quiet -exclude=G104 ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
+
+#### `modguard new [flags]`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dir <path>` | `.` | Parent directory for the new module |
+| `--kind <service\|lib>` | `service` | Module kind |
+| `--name <name>` | — | Module directory name (lowercase letters, digits, hyphens) |
+| `--module <path>` | — | Go module path (e.g. `github.com/org/myservice`) |
+| `--go <version>` | `1.26.0` | Go version for `go.mod` |
+
+#### `modguard sdk check` & `modguard sdk new`
+
+| Command | Flag | Default | Description |
+| --- | --- | --- | --- |
+| `sdk check` | `--skip-standalone` | `false` | Skip out-of-repo standalone SDK and consumer tests |
+| `sdk new` | `--kind <multi\|single>` | `multi` | SDK kind |
+| `sdk new` | `--name <name>` | — | New SDK package name |
+| `sdk new` | `--op <Method>` | — | Exported capability method name |
+| `sdk new` | `--provider <name>` | — | Initial supplier package for a `multi`-provider SDK |
+
+#### `modguard skill <install|update|remove> [flags] [dir]`
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dest <path>` | `.agents/skills` | Skills parent directory (relative to `dir`, or absolute) |
+| `--force` | `false` | Overwrite on `install`, or install if missing on `update` (not applicable to `remove`) |
+
 ## Examples
 
 ### Check standalone modules in a monorepo
