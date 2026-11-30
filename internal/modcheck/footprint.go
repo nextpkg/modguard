@@ -4,10 +4,9 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
+	"go/types"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +16,8 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+	"golang.org/x/tools/go/packages"
 )
 
 // FootprintOptions configures binary footprint analysis for a Go module.
@@ -63,22 +64,30 @@ var linkerAggregateSymbols = map[string]bool{
 	"runtime.data":            true,
 	"runtime.ebss":            true,
 	"runtime.edata":           true,
+	"runtime.egcbss":          true,
+	"runtime.egcdata":         true,
+	"runtime.eitablink":       true,
+	"runtime.end":             true,
 	"runtime.enoptrbss":       true,
 	"runtime.enoptrdata":      true,
 	"runtime.epclntab":        true,
+	"runtime.erodata":         true,
 	"runtime.esymtab":         true,
 	"runtime.etext":           true,
+	"runtime.etypelink":       true,
 	"runtime.etypes":          true,
 	"runtime.findfunctab":     true,
 	"runtime.firstmoduledata": true,
 	"runtime.gcbss":           true,
 	"runtime.gcdata":          true,
+	"runtime.itablink":        true,
 	"runtime.noptrbss":        true,
 	"runtime.noptrdata":       true,
 	"runtime.pclntab":         true,
 	"runtime.rodata":          true,
 	"runtime.symtab":          true,
 	"runtime.text":            true,
+	"runtime.typelink":        true,
 	"runtime.types":           true,
 }
 
@@ -87,8 +96,8 @@ var linkerAggregateSymbols = map[string]bool{
 // top contributing packages via `go tool nm -size`, and highlights notable
 // heavyweight stdlib pull-ins for libraries.
 func Footprint(opts FootprintOptions) (FootprintResult, error) {
-	if opts.MaxMB < 0 {
-		return FootprintResult{}, fmt.Errorf("invalid --max-mb %.2f: must be >= 0", opts.MaxMB)
+	if math.IsNaN(opts.MaxMB) || math.IsInf(opts.MaxMB, 0) || opts.MaxMB < 0 {
+		return FootprintResult{}, fmt.Errorf("invalid --max-mb %v: must be a finite number >= 0", opts.MaxMB)
 	}
 	if opts.Top < 0 {
 		return FootprintResult{}, fmt.Errorf("invalid --top %d: must be >= 0", opts.Top)
@@ -123,6 +132,11 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 		return FootprintResult{}, err
 	}
 
+	isMain := target.Name == "main"
+	if !isMain && isInternalImportPath(target.ImportPath) {
+		return FootprintResult{}, fmt.Errorf("cannot analyze footprint of internal package %q from a synthetic external main; target a public package or a cmd/... main package via --pkg", target.ImportPath)
+	}
+
 	tmpDir, err := os.MkdirTemp("", "modguard-footprint-")
 	if err != nil {
 		return FootprintResult{}, err
@@ -134,7 +148,6 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 
 	buildDir := dir
 	buildPkg := target.ImportPath
-	isMain := target.Name == "main"
 
 	if !isMain {
 		synthDir := filepath.Join(tmpDir, "harness")
@@ -217,6 +230,15 @@ func FormatFootprint(w io.Writer, res FootprintResult) {
 	}
 }
 
+func isInternalImportPath(importPath string) bool {
+	for seg := range strings.SplitSeq(importPath, "/") {
+		if seg == "internal" {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveFootprintTarget(dir, pkgPattern string) (*listPackage, error) {
 	pattern := strings.TrimSpace(pkgPattern)
 	autoSelect := pattern == "" || pattern == "."
@@ -272,6 +294,13 @@ func resolveFootprintTarget(dir, pkgPattern string) (*listPackage, error) {
 	return nil, fmt.Errorf("no buildable non-test Go package found for %q (specify a target package with --pkg)", pattern)
 }
 
+func syntheticRequireVersion(modPath string) string {
+	if _, majorVer, ok := module.SplitPathVersion(modPath); ok && len(majorVer) >= 2 && (majorVer[0] == '/' || majorVer[0] == '.') && majorVer[1] == 'v' {
+		return majorVer[1:] + ".0.0"
+	}
+	return "v0.0.0"
+}
+
 func createSyntheticMain(synthDir, modDir string, mf *modfile.File, target *listPackage) error {
 	if err := os.MkdirAll(synthDir, 0755); err != nil {
 		return err
@@ -283,38 +312,49 @@ func createSyntheticMain(synthDir, modDir string, mf *modfile.File, target *list
 	}
 	modPath := mf.Module.Mod.Path
 
-	var gm strings.Builder
-	fmt.Fprintf(&gm, "module example.invalid/modguardfootprint\n\ngo %s\n\n", goVer)
-	fmt.Fprintf(&gm, "require %s v0.0.0\n", modPath)
+	var synth modfile.File
+	if err := synth.AddModuleStmt("example.invalid/modguardfootprint"); err != nil {
+		return err
+	}
+	if err := synth.AddGoStmt(goVer); err != nil {
+		return err
+	}
+	if err := synth.AddRequire(modPath, syntheticRequireVersion(modPath)); err != nil {
+		return err
+	}
 	for _, req := range mf.Require {
 		if req.Mod.Path == modPath {
 			continue
 		}
-		if req.Indirect {
-			fmt.Fprintf(&gm, "require %s %s // indirect\n", req.Mod.Path, req.Mod.Version)
-		} else {
-			fmt.Fprintf(&gm, "require %s %s\n", req.Mod.Path, req.Mod.Version)
+		if err := synth.AddRequire(req.Mod.Path, req.Mod.Version); err != nil {
+			return err
 		}
 	}
-	fmt.Fprintf(&gm, "\nreplace %s => %s\n", modPath, modDir)
+	if err := synth.AddReplace(modPath, "", modDir, ""); err != nil {
+		return err
+	}
 	for _, rep := range mf.Replace {
+		if rep.Old.Path == modPath && rep.Old.Version == "" {
+			continue
+		}
 		newPath := rep.New.Path
 		if rep.New.Version == "" && !filepath.IsAbs(newPath) {
 			newPath = filepath.Join(modDir, newPath)
 		}
-		if rep.Old.Version != "" {
-			if rep.New.Version != "" {
-				fmt.Fprintf(&gm, "replace %s %s => %s %s\n", rep.Old.Path, rep.Old.Version, newPath, rep.New.Version)
-			} else {
-				fmt.Fprintf(&gm, "replace %s %s => %s\n", rep.Old.Path, rep.Old.Version, newPath)
-			}
-		} else if rep.New.Version != "" {
-			fmt.Fprintf(&gm, "replace %s => %s %s\n", rep.Old.Path, newPath, rep.New.Version)
-		} else {
-			fmt.Fprintf(&gm, "replace %s => %s\n", rep.Old.Path, newPath)
+		if err := synth.AddReplace(rep.Old.Path, rep.Old.Version, newPath, rep.New.Version); err != nil {
+			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(synthDir, "go.mod"), []byte(gm.String()), 0644); err != nil {
+	for _, exc := range mf.Exclude {
+		if err := synth.AddExclude(exc.Mod.Path, exc.Mod.Version); err != nil {
+			return err
+		}
+	}
+	rawSynth, err := synth.Format()
+	if err != nil {
+		return fmt.Errorf("format synthetic go.mod: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(synthDir, "go.mod"), rawSynth, 0644); err != nil {
 		return err
 	}
 	if sumData, err := os.ReadFile(filepath.Join(modDir, "go.sum")); err == nil {
@@ -323,12 +363,12 @@ func createSyntheticMain(synthDir, modDir string, mf *modfile.File, target *list
 		}
 	}
 
-	mainSrc := synthesizeMainSource(target)
+	mainSrc := synthesizeMainSource(modDir, target)
 	return os.WriteFile(filepath.Join(synthDir, "main.go"), []byte(mainSrc), 0644)
 }
 
-func synthesizeMainSource(target *listPackage) string {
-	exprs := pickExportedAnchorExprs(target)
+func synthesizeMainSource(modDir string, target *listPackage) string {
+	exprs := pickExportedAnchorExprs(modDir, target)
 	if len(exprs) == 0 {
 		return fmt.Sprintf("package main\n\nimport _ %q\n\nfunc main() {}\n", target.ImportPath)
 	}
@@ -341,68 +381,77 @@ func synthesizeMainSource(target *listPackage) string {
 	return b.String()
 }
 
-// pickExportedAnchorExprs inspects the build-matched non-test Go files of target
-// and returns expressions referencing its exported non-generic functions (or, if
-// none exist, exported variables or non-generic types) under package alias `target`.
-func pickExportedAnchorExprs(target *listPackage) []string {
-	fset := token.NewFileSet()
-	var funcs, vars, typNames []string
-	for _, name := range target.GoFiles {
-		f, err := parser.ParseFile(fset, filepath.Join(target.Dir, name), nil, parser.SkipObjectResolution)
-		if err != nil {
+// pickExportedAnchorExprs inspects the type-checked package scope of target and
+// returns anchor expressions referencing all exported non-generic functions,
+// variables, and non-constraint types under package alias `target`.
+func pickExportedAnchorExprs(modDir string, target *listPackage) []string {
+	cfg := &packages.Config{
+		Dir:  modDir,
+		Mode: packages.NeedName | packages.NeedTypes,
+		Env:  footprintEnv(),
+	}
+	pkgs, err := packages.Load(cfg, target.ImportPath)
+	if err != nil || len(pkgs) == 0 {
+		return nil
+	}
+	var loaded *packages.Package
+	for _, p := range pkgs {
+		if p.PkgPath == target.ImportPath && p.Types != nil {
+			loaded = p
+			break
+		}
+	}
+	if loaded == nil {
+		return nil
+	}
+
+	scope := loaded.Types.Scope()
+	var exprs []string
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		if !obj.Exported() {
 			continue
 		}
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Recv == nil && d.Name.IsExported() && (d.Type.TypeParams == nil || len(d.Type.TypeParams.List) == 0) {
-					funcs = append(funcs, "target."+d.Name.Name)
-				}
-			case *ast.GenDecl:
-				switch d.Tok {
-				case token.VAR:
-					for _, spec := range d.Specs {
-						vs, ok := spec.(*ast.ValueSpec)
-						if !ok {
-							continue
-						}
-						for _, ident := range vs.Names {
-							if ident.IsExported() {
-								vars = append(vars, "&target."+ident.Name)
-							}
-						}
-					}
-				case token.TYPE:
-					for _, spec := range d.Specs {
-						ts, ok := spec.(*ast.TypeSpec)
-						if !ok {
-							continue
-						}
-						if ts.Name.IsExported() && (ts.TypeParams == nil || len(ts.TypeParams.List) == 0) {
-							typNames = append(typNames, "(*target."+ts.Name.Name+")(nil)")
-						}
-					}
-				}
+		switch sym := obj.(type) {
+		case *types.Func:
+			if sig, ok := sym.Type().(*types.Signature); ok && sig.TypeParams().Len() == 0 {
+				exprs = append(exprs, "target."+name)
 			}
+		case *types.Var:
+			exprs = append(exprs, "&target."+name)
+		case *types.TypeName:
+			if isGenericType(sym.Type()) {
+				continue
+			}
+			// Skip type-constraint interfaces (e.g. `~int | ~float64`, `comparable`, or embedded constraints)
+			// which cannot be instantiated as value/pointer types outside a type parameter list.
+			if iface, ok := types.Unalias(sym.Type()).Underlying().(*types.Interface); ok && !iface.IsMethodSet() {
+				continue
+			}
+			exprs = append(exprs, "(*target."+name+")(nil)")
 		}
 	}
-	slices.Sort(funcs)
-	funcs = slices.Compact(funcs)
-	if len(funcs) > 0 {
-		return funcs
+	slices.Sort(exprs)
+	return slices.Compact(exprs)
+}
+
+func isGenericType(t types.Type) bool {
+	switch x := t.(type) {
+	case *types.Named:
+		return x.TypeParams().Len() > 0
+	case *types.Alias:
+		return x.TypeParams().Len() > 0
 	}
-	slices.Sort(vars)
-	vars = slices.Compact(vars)
-	if len(vars) > 0 {
-		return vars
-	}
-	slices.Sort(typNames)
-	typNames = slices.Compact(typNames)
-	return typNames
+	return false
 }
 
 func aggregateNMByPackage(nmOutput string, topN int) ([]PackageFootprint, int64) {
+	type addrKey struct {
+		section string
+		addr    string
+	}
 	byPkg := make(map[string]int64)
+	seenAddr := make(map[addrKey]bool)
 	var total int64
 
 	sc := bufio.NewScanner(strings.NewReader(nmOutput))
@@ -418,8 +467,9 @@ func aggregateNMByPackage(nmOutput string, topN int) ([]PackageFootprint, int64)
 			continue
 		}
 		symType := fields[2]
-		switch symType {
-		case "T", "t", "D", "d", "R", "r":
+		section := strings.ToUpper(symType)
+		switch section {
+		case "T", "D", "R":
 		default:
 			continue
 		}
@@ -428,10 +478,20 @@ func aggregateNMByPackage(nmOutput string, topN int) ([]PackageFootprint, int64)
 			continue
 		}
 		symName := strings.Join(fields[3:], " ")
+		// Exclude compiler-generated generic dictionary rodata symbols which absorb
+		// unnamed Mach-O rodata gaps in `go tool nm -size` address-delta sizing.
+		if section == "R" && strings.Contains(symName, "..dict.") {
+			continue
+		}
 		pkg := extractPackageFromSymbol(symName)
 		if pkg == "" {
 			continue
 		}
+		ak := addrKey{section: section, addr: fields[0]}
+		if seenAddr[ak] {
+			continue
+		}
+		seenAddr[ak] = true
 		byPkg[pkg] += size
 		total += size
 	}
@@ -461,7 +521,7 @@ func extractPackageFromSymbol(sym string) string {
 	if sym == "" || linkerAggregateSymbols[sym] {
 		return ""
 	}
-	for _, skip := range []string{"$", "_", "go:", "type:", "itab.", "go.buildid", "go.info."} {
+	for _, skip := range []string{"$", "_", "go:", "type:", "itab.", "go.buildid", "go.info.", "runtime.gcbits."} {
 		if strings.HasPrefix(sym, skip) {
 			return ""
 		}
@@ -499,10 +559,18 @@ func findHeavyweightStdlib(imports, deps []string) []string {
 	return found
 }
 
+func footprintEnv() []string {
+	env := append(os.Environ(), "GOWORK=off")
+	if _, ok := os.LookupEnv("CGO_ENABLED"); !ok {
+		env = append(env, "CGO_ENABLED=0")
+	}
+	return env
+}
+
 func runFootprintCmd(dir, bin string, args ...string) (string, error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = append(cmd.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+	cmd.Env = footprintEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {

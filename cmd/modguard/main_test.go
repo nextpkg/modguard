@@ -195,4 +195,21 @@ func TestCLIDiscoverHygieneAndFootprint(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "footprint budget exceeded") {
 		t.Fatalf("expected budget exceeded error, got stderr=%q", errBuf.String())
 	}
+
+	// Non-finite --max-mb values must exit with usage code 2.
+	for _, bad := range []string{"NaN", "+Inf", "-Inf"} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"footprint", "--max-mb", bad, alphaDir}, &out, &errBuf); code != 2 {
+			t.Fatalf("footprint --max-mb=%s exit=%d, want 2; stderr=%s", bad, code, errBuf.String())
+		}
+	}
+
+	// Invalid check flags with --discover must exit 2 before filesystem discovery fails.
+	emptyDir := t.TempDir()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--discover", "--level", "bogus", emptyDir}, &out, &errBuf); code != 2 {
+		t.Fatalf("check --discover --level bogus exit=%d, want 2; stderr=%s", code, errBuf.String())
+	}
 }

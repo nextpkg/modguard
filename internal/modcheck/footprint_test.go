@@ -2,6 +2,7 @@ package modcheck
 
 import (
 	"bytes"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -187,6 +188,12 @@ func TestExtractPackageFromSymbol(t *testing.T) {
 		{"runtime.mallocgc", "runtime"},
 		{"runtime.pclntab", ""},
 		{"runtime.rodata", ""},
+		{"runtime.egcdata", ""},
+		{"runtime.erodata", ""},
+		{"runtime.typelink", ""},
+		{"runtime.itablink", ""},
+		{"runtime.end", ""},
+		{"runtime.gcbits.01", ""},
 		{"type:.eq.foo/bar.Baz", ""},
 		{"go:func.*", ""},
 		{"$f32.358637bd", ""},
@@ -196,5 +203,88 @@ func TestExtractPackageFromSymbol(t *testing.T) {
 		if got := extractPackageFromSymbol(tc.sym); got != tc.want {
 			t.Errorf("extractPackageFromSymbol(%q) = %q, want %q", tc.sym, got, tc.want)
 		}
+	}
+}
+
+func TestFootprintV2SpacesConstraintsInternalAndValidation(t *testing.T) {
+	// 1. v2 module inside a directory containing spaces, with exclude directive,
+	// generic type-constraint interfaces, and a struct method alongside a helper func.
+	v2Dir := filepath.Join(t.TempDir(), "path with spaces", "v2mod")
+	writeFiles(t, v2Dir, map[string]string{
+		"go.mod": "module example.invalid/v2lib/v2\n\ngo 1.27.4\n\nexclude example.invalid/broken v1.0.0\n",
+		"lib.go": `package v2lib
+
+type Number interface {
+	~int | ~float64
+}
+
+type Comp interface {
+	comparable
+}
+
+type NumberAlias = Number
+
+type Box[T Number] struct{ V T }
+
+type Worker struct{}
+
+func (Worker) Run() string { return "work" }
+
+func Helper() int { return 1 }
+
+var DefaultWorker Worker
+`,
+	})
+	res, err := Footprint(FootprintOptions{
+		Dir: v2Dir,
+		Pkg: ".",
+		Top: 5,
+	})
+	if err != nil {
+		t.Fatalf("Footprint(v2 + spaces + constraints): %v", err)
+	}
+	if res.TargetPackage != "example.invalid/v2lib/v2" || res.StrippedBytes <= 0 {
+		t.Fatalf("unexpected v2 footprint result: %+v", res)
+	}
+
+	// 2. Targeting a non-main internal/ package must return a clear error.
+	intDir := t.TempDir()
+	writeFiles(t, intDir, map[string]string{
+		"go.mod":                "module example.invalid/intmod\n\ngo 1.27.4\n",
+		"internal/core/core.go": "package core\nfunc Run() {}\n",
+		"cmd/tool/main.go":      "package main\nimport \"example.invalid/intmod/internal/core\"\nfunc main() { core.Run() }\n",
+	})
+	if _, err := Footprint(FootprintOptions{Dir: intDir, Pkg: "./internal/core"}); err == nil || !strings.Contains(err.Error(), "internal package") {
+		t.Fatalf("expected internal package error, got: %v", err)
+	}
+
+	// 3. Reject NaN, +Inf, -Inf, and negative --max-mb.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.5} {
+		if _, err := Footprint(FootprintOptions{Dir: v2Dir, MaxMB: bad}); err == nil {
+			t.Errorf("expected error for --max-mb=%v", bad)
+		}
+	}
+}
+
+func TestAggregateNMByPackageDedupAndDictFilter(t *testing.T) {
+	nmOut := strings.Join([]string{
+		// Duplicate addresses in the same section must only be counted once.
+		"100001000 1000 T pkg/alpha.FuncA",
+		"100001000 1000 T pkg/alpha.FuncAAlias",
+		// Compiler-generated ..dict. R symbols must be filtered out.
+		"100002000 15296 R internal/sync..dict.entry[*internal/abi.Type,interface {}]",
+		// Runtime section markers must be filtered out and not swallow a real symbol at same addr.
+		"100003000 2000 R runtime.erodata",
+		"100003000 500 R pkg/beta.Table",
+		// BSS must be ignored.
+		"100004000 33554432 B crypto/internal/fips140/drbg.memory",
+	}, "\n")
+
+	top, total := aggregateNMByPackage(nmOut, 10)
+	if total != 1500 {
+		t.Fatalf("total=%d, want 1500 (top=%+v)", total, top)
+	}
+	if len(top) != 2 || top[0].Package != "pkg/alpha" || top[0].Bytes != 1000 || top[1].Package != "pkg/beta" || top[1].Bytes != 500 {
+		t.Fatalf("unexpected top packages: %+v", top)
 	}
 }

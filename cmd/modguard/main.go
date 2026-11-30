@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -191,9 +192,9 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	fs.Var(&allowInternalIn, "allow-internal-in", "module-local dir prefix exempted from api/no-internal-leak (repeatable or CSV)")
 	fs.Var(&excludeDirTest, "exclude-dir-test", "extra standalone test after removing dir: dir:pkgPattern (repeatable or CSV)")
 	stdlibOnly := fs.Bool("stdlib-only", false, "forbid non-stdlib transitive dependencies in non-test packages")
-	forbidSubpkgOnlyDeps := fs.Bool("forbid-subpkg-only-deps", false, "forbid direct go.mod dependencies used only by a single non-root, non-internal subpackage subtree")
-	checkAPIHygiene := fs.Bool("check-api-hygiene", false, "check for unused exported sentinels/enums and redundant exported same-package function aliases")
-	discover := fs.Bool("discover", false, "recursively discover all go.mod directories under target dir(s)")
+	forbidSubpkgOnlyDeps := fs.Bool("forbid-subpkg-only-deps", false, "forbid direct go.mod dependencies used only by a single non-root, non-internal, non-main subpackage subtree")
+	checkAPIHygiene := fs.Bool("check-api-hygiene", false, "check for unused exported sentinels/enums (exempting external re-exports, zero values, and pure wire enums) and non-deprecated redundant same-package function aliases")
+	discover := fs.Bool("discover", false, "recursively discover all go.mod directories under target dir(s) (skips .git, vendor, testdata, node_modules, hidden dirs)")
 	modernize := fs.Bool("modernize", false, "run native go fix -diff ./... modernization check")
 	skipStandalone := fs.Bool("skip-standalone", false, "skip out-of-repo standalone export tests at strict level")
 	withTools := fs.Bool("with-tools", false, "also run gofmt and go vet")
@@ -208,15 +209,6 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	dirs, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
-	}
-	if len(dirs) == 0 {
-		dirs = []string{"."}
-	}
-	if *discover {
-		dirs, err = modcheck.DiscoverModules(dirs)
-		if err != nil {
-			return err
-		}
 	}
 	level, err := modcheck.ParseLevel(*levelStr)
 	if err != nil {
@@ -233,6 +225,15 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	excludeTests, err := parsePairs(excludeDirTest, ":")
 	if err != nil {
 		return usageError{fmt.Sprintf("invalid --exclude-dir-test: %v", err)}
+	}
+	if len(dirs) == 0 {
+		dirs = []string{"."}
+	}
+	if *discover {
+		dirs, err = modcheck.DiscoverModules(dirs)
+		if err != nil {
+			return err
+		}
 	}
 
 	var failed []string
@@ -291,7 +292,7 @@ func runFootprint(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("modguard footprint", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: modguard footprint [flags] [dir]\n\nAnalyze compiled binary footprint for a Go library or CLI module (default: .).\n\nFlags:\n")
+		fmt.Fprintf(stderr, "Usage: modguard footprint [flags] [dir]\n\nAnalyze compiled binary footprint for a Go library or CLI module (default: .).\nDefaults to CGO_ENABLED=0 unless CGO_ENABLED is already set in the environment.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
@@ -310,8 +311,8 @@ func runFootprint(args []string, stdout, stderr io.Writer) error {
 	if len(pos) == 1 {
 		dir = pos[0]
 	}
-	if *maxMB < 0 {
-		return usageError{fmt.Sprintf("invalid --max-mb %.2f: must be >= 0", *maxMB)}
+	if math.IsNaN(*maxMB) || math.IsInf(*maxMB, 0) || *maxMB < 0 {
+		return usageError{fmt.Sprintf("invalid --max-mb %v: must be a finite number >= 0", *maxMB)}
 	}
 	if *top < 0 {
 		return usageError{fmt.Sprintf("invalid --top %d: must be >= 0", *top)}
