@@ -4,6 +4,8 @@
 
 ## Install
 
+Requires Go 1.27.4 or newer.
+
 ```sh
 go install github.com/nextpkg/modguard/cmd/modguard@latest
 ```
@@ -11,7 +13,7 @@ go install github.com/nextpkg/modguard/cmd/modguard@latest
 Or run a pinned version directly without installing:
 
 ```sh
-go run github.com/nextpkg/modguard/cmd/modguard@v0.1.0 check --level strict .
+go run github.com/nextpkg/modguard/cmd/modguard@v0.3.2 check --level strict .
 ```
 
 ## Why `modguard`
