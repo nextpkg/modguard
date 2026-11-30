@@ -193,7 +193,7 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	fs.Var(&excludeDirTest, "exclude-dir-test", "extra standalone test after removing dir: dir:pkgPattern (repeatable or CSV)")
 	stdlibOnly := fs.Bool("stdlib-only", false, "forbid non-stdlib transitive dependencies in non-test packages")
 	forbidSubpkgOnlyDeps := fs.Bool("forbid-subpkg-only-deps", false, "forbid direct go.mod dependencies used only by a single non-root, non-internal, non-main subpackage subtree")
-	checkAPIHygiene := fs.Bool("check-api-hygiene", false, "check for unused exported sentinels/enums (exempting external re-exports, zero values, and pure wire enums) and non-deprecated redundant same-package function aliases")
+	checkAPIHygiene := fs.Bool("check-api-hygiene", false, "opt-in check for unused exported sentinels/enums and non-deprecated redundant aliases (omit on shared contract/SDK modules exporting errors for external callers)")
 	discover := fs.Bool("discover", false, "recursively discover all go.mod directories under target dir(s) (skips .git, vendor, testdata, node_modules, hidden dirs)")
 	modernize := fs.Bool("modernize", false, "run native go fix -diff ./... modernization check")
 	skipStandalone := fs.Bool("skip-standalone", false, "skip out-of-repo standalone export tests at strict level")

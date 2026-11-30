@@ -74,7 +74,7 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--exclude-dir-test <dir:pkgPattern>` | — | Extra out-of-repo standalone test after removing `dir` *(repeatable / CSV)* |
 | `--stdlib-only` | `false` | Forbid non-stdlib transitive dependencies in non-test packages (`[deps/stdlib-only]`; test-only deps in `go.mod` remain allowed) |
 | `--forbid-subpkg-only-deps` | `false` | Forbid direct `go.mod` dependencies unused by root and confined to a single non-root, non-`internal/`, non-`main` subpackage subtree (`[mod/subpkg-only-dep]`) |
-| `--check-api-hygiene` | `false` | Detect unused exported sentinel errors and partial-zombie typed enum constants (`[api/unused-sentinel]`, exempting external re-exports, zero values, `//go:build` ignored-file references, and pure wire enums with zero in-module production uses) plus non-`Deprecated:` redundant same-package exported function aliases (`[api/redundant-alias]`) |
+| `--check-api-hygiene` | `false` | Opt-in check for unused exported sentinel errors and partial-zombie typed enum constants (`[api/unused-sentinel]`, exempting external re-exports, zero values, `//go:build` ignored-file references, and pure wire enums with zero in-module production uses) plus non-`Deprecated:` redundant same-package exported function aliases (`[api/redundant-alias]`); omit on shared contract/SDK modules whose exported `Err...` sentinels are returned only by external modules |
 | `--discover` | `false` | Recursively discover all `go.mod` directories under target dir(s) in deterministic sorted order (skipping `.git`, `vendor`, `testdata`, `node_modules`, and hidden dirs) |
 | `--modernize` | `false` | Run native `GOWORK=off go fix -diff ./...` modernization check (`[tools/modernize]`) |
 | `--skip-standalone` | `false` | Skip out-of-repo standalone export tests at `strict` level |
@@ -143,7 +143,7 @@ modguard check --level strict --forbid-env --stdlib-only \
   --all-tools --security .
 
 # Auto-discover and check every Go module in a monorepo
-modguard check --level strict --discover --check-api-hygiene .
+modguard check --level strict --discover .
 
 # Measure compiled binary footprint and enforce a CI size budget
 modguard footprint --max-mb 4.0 --top 10 .
