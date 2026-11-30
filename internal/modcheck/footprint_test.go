@@ -288,3 +288,64 @@ func TestAggregateNMByPackageDedupAndDictFilter(t *testing.T) {
 		t.Fatalf("unexpected top packages: %+v", top)
 	}
 }
+
+func TestFootprintBuildTags(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.invalid/taggedlib\n\ngo 1.27.4\n",
+		"core.go": `package taggedlib
+
+func Base(a, b int) int { return a + b }
+`,
+		"extra.go": `//go:build extra
+
+package taggedlib
+
+import "net/http"
+
+func ExtraFetch(u string) (*http.Response, error) {
+	return http.Get(u)
+}
+`,
+	})
+
+	baseRes, err := Footprint(FootprintOptions{
+		Dir: dir,
+		Pkg: ".",
+		Top: 5,
+	})
+	if err != nil {
+		t.Fatalf("Footprint(base): %v", err)
+	}
+	if baseRes.BuildTags != "" {
+		t.Fatalf("expected empty BuildTags, got %q", baseRes.BuildTags)
+	}
+	if len(baseRes.HeavyweightStdlib) != 0 {
+		t.Fatalf("expected zero heavyweight stdlib without tags, got %v", baseRes.HeavyweightStdlib)
+	}
+
+	taggedRes, err := Footprint(FootprintOptions{
+		Dir:  dir,
+		Pkg:  ".",
+		Tags: "extra",
+		Top:  5,
+	})
+	if err != nil {
+		t.Fatalf("Footprint(tags=extra): %v", err)
+	}
+	if taggedRes.BuildTags != "extra" {
+		t.Fatalf("BuildTags = %q, want extra", taggedRes.BuildTags)
+	}
+	if !slices.Contains(taggedRes.HeavyweightStdlib, "net/http") {
+		t.Fatalf("expected net/http in HeavyweightStdlib with --tags extra, got %v", taggedRes.HeavyweightStdlib)
+	}
+	if taggedRes.StrippedBytes <= baseRes.StrippedBytes {
+		t.Fatalf("expected tagged binary (%d bytes) to be larger than base binary (%d bytes)", taggedRes.StrippedBytes, baseRes.StrippedBytes)
+	}
+
+	var report bytes.Buffer
+	FormatFootprint(&report, taggedRes)
+	if !strings.Contains(report.String(), "Build tags:         extra") {
+		t.Fatalf("expected Build tags line in report:\n%s", report.String())
+	}
+}

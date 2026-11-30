@@ -94,6 +94,7 @@ Defaults to `CGO_ENABLED=0` unless `CGO_ENABLED` is explicitly set in the caller
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--pkg <pattern>` | `.` | Target package pattern (auto-selects first `./cmd/...` `main` package if root has no non-test Go files; non-`main` `internal/` targets are rejected) |
+| `--tags <tags>` | `""` | Comma-separated Go build tags passed consistently to `go list`, `go build`, and symbol inspection |
 | `--max-mb <float>` | `0` | Optional stripped binary size budget in MiB (finite number `>= 0`); exits 1 if exceeded |
 | `--top <int>` | `10` | Number of top contributing packages to display from `go tool nm -size` |
 
@@ -146,7 +147,7 @@ modguard check --level strict --discover --check-api-hygiene .
 
 # Measure compiled binary footprint and enforce a CI size budget
 modguard footprint --max-mb 4.0 --top 10 .
-modguard footprint --pkg ./cmd/mycli --max-mb 12.0 .
+modguard footprint --pkg ./cmd/mycli --tags nomsgpack --max-mb 12.0 .
 
 # Enforce layered isolation and restricted third-party SDK usage
 modguard check --level strict \

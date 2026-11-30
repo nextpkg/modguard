@@ -43,7 +43,7 @@ modguard check --level strict --forbid-env --with-tools .
 
 # Measure compiled binary footprint and enforce a CI size budget
 modguard footprint --max-mb 4.0 --top 10 .
-modguard footprint --pkg ./cmd/mycli --max-mb 12.0 .
+modguard footprint --pkg ./cmd/mycli --tags nomsgpack --max-mb 12.0 .
 
 # Scaffold a compliant standalone service or library
 modguard new --kind service --dir ./services --name billing --module github.com/org/repo/services/billing

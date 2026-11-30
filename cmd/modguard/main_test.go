@@ -212,4 +212,27 @@ func TestCLIDiscoverHygieneAndFootprint(t *testing.T) {
 	if code := run([]string{"check", "--discover", "--level", "bogus", emptyDir}, &out, &errBuf); code != 2 {
 		t.Fatalf("check --discover --level bogus exit=%d, want 2; stderr=%s", code, errBuf.String())
 	}
+
+	// Footprint --tags passes build tags through to list, symbol inspection, and build.
+	taggedDir := filepath.Join(tmp, "tagged")
+	if err := os.MkdirAll(taggedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, "go.mod"), []byte("module example.invalid/tagged\n\ngo 1.27.4\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, "base.go"), []byte("package tagged\nfunc Base() int { return 1 }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taggedDir, "extra.go"), []byte("//go:build extra\n\npackage tagged\nimport \"net/http\"\nfunc Fetch(u string) (*http.Response, error) { return http.Get(u) }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"footprint", "--tags", "extra", "--top", "5", taggedDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("footprint --tags extra exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Build tags:         extra") || !strings.Contains(out.String(), "Heavyweight stdlib:") || !strings.Contains(out.String(), "net/http") {
+		t.Fatalf("unexpected footprint --tags stdout:\n%s", out.String())
+	}
 }
