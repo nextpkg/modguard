@@ -18,7 +18,7 @@ Principle: **enforce structural and dependency rules automatically with `modguar
 - **No stuttering**: do not repeat the package name in exported symbols (`gateway.New`, not `gateway.NewGateway`).
 - **Avoid stdlib collisions**: when wrapping or extending a stdlib concept, pick a clear distinct name (`httpx`, `ximage`).
 - **Never name directories or files after ticket numbers or dates**: name by responsibility and domain.
-- **Anti-bloat & minimalism**: keep core domain/library packages IO-abstract (inject transports/stores via small interfaces), keep one canonical engine rather than duplicated parallel cores, avoid peripheral adapter deps polluting a shared `go.mod` (`--forbid-subpkg-only-deps`), eliminate zombie exported sentinels/aliases (`--check-api-hygiene`), and track CLI/service binary growth with `modguard footprint --max-mb <budget>` (passing `--tags <tags>` when production builds use build tags).
+- **Anti-bloat & minimalism**: keep core domain/library packages IO-abstract (inject transports/stores via small interfaces), keep one canonical engine rather than duplicated parallel cores, avoid peripheral adapter deps polluting a shared `go.mod` (`--forbid-subpkg-only-deps`), eliminate zombie exported sentinels/aliases (`--check-api-hygiene`), and track CLI/service binary growth with `modguard footprint --max-mb <budget>` (defaults to `CGO_ENABLED=0 GOOS=linux` ELF; override via `GOOS`/`GOARCH`/`CGO_ENABLED` and pass `--tags <tags>` when production builds use build tags).
 
 ## Rules Enforced Automatically by `modguard check`
 

@@ -89,7 +89,7 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 
 #### `modguard footprint [flags] [dir]`
 
-Defaults to `CGO_ENABLED=0` unless `CGO_ENABLED` is explicitly set in the caller's environment.
+Defaults to `CGO_ENABLED=0` and `GOOS=linux` (ELF) when unset, producing deterministic Linux CI binary sizes and true ELF `st_size` symbol attribution across macOS and Linux. Override via `GOOS`, `GOARCH`, or `CGO_ENABLED` in the caller's environment.
 
 | Flag | Default | Description |
 | --- | --- | --- |
