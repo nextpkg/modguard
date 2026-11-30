@@ -24,6 +24,7 @@ import (
 type FootprintOptions struct {
 	Dir   string
 	Pkg   string
+	Tags  string
 	MaxMB float64
 	Top   int
 }
@@ -39,6 +40,7 @@ type FootprintResult struct {
 	ModulePath        string
 	TargetPackage     string
 	IsMain            bool
+	BuildTags         string
 	StrippedBytes     int64
 	StrippedMiB       float64
 	MaxMB             float64
@@ -127,7 +129,8 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 	}
 	modPath := mf.Module.Mod.Path
 
-	target, err := resolveFootprintTarget(dir, opts.Pkg)
+	tags := strings.TrimSpace(opts.Tags)
+	target, err := resolveFootprintTarget(dir, opts.Pkg, tags)
 	if err != nil {
 		return FootprintResult{}, err
 	}
@@ -151,14 +154,16 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 
 	if !isMain {
 		synthDir := filepath.Join(tmpDir, "harness")
-		if err := createSyntheticMain(synthDir, dir, mf, target); err != nil {
+		if err := createSyntheticMain(synthDir, dir, mf, target, tags); err != nil {
 			return FootprintResult{}, err
 		}
 		buildDir = synthDir
 		buildPkg = "."
 	}
 
-	if _, err := runFootprintCmd(buildDir, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", strippedBin, buildPkg); err != nil {
+	strippedArgs := append([]string{"build", "-trimpath"}, buildTagFlags(tags)...)
+	strippedArgs = append(strippedArgs, "-ldflags=-s -w", "-o", strippedBin, buildPkg)
+	if _, err := runFootprintCmd(buildDir, "go", strippedArgs...); err != nil {
 		return FootprintResult{}, fmt.Errorf("build stripped binary: %w", err)
 	}
 	info, err := os.Stat(strippedBin)
@@ -168,7 +173,9 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 	strippedBytes := info.Size()
 	strippedMiB := float64(strippedBytes) / (1024 * 1024)
 
-	if _, err := runFootprintCmd(buildDir, "go", "build", "-trimpath", "-o", symBin, buildPkg); err != nil {
+	symArgs := append([]string{"build", "-trimpath"}, buildTagFlags(tags)...)
+	symArgs = append(symArgs, "-o", symBin, buildPkg)
+	if _, err := runFootprintCmd(buildDir, "go", symArgs...); err != nil {
 		return FootprintResult{}, fmt.Errorf("build symbol binary: %w", err)
 	}
 	nmOut, err := runFootprintCmd(buildDir, "go", "tool", "nm", "-size", symBin)
@@ -187,6 +194,7 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 		ModulePath:        modPath,
 		TargetPackage:     target.ImportPath,
 		IsMain:            isMain,
+		BuildTags:         tags,
 		StrippedBytes:     strippedBytes,
 		StrippedMiB:       strippedMiB,
 		MaxMB:             opts.MaxMB,
@@ -205,6 +213,9 @@ func FormatFootprint(w io.Writer, res FootprintResult) {
 		kind = "main"
 	}
 	fmt.Fprintf(w, "modguard footprint: %s (%s)\n", res.TargetPackage, kind)
+	if res.BuildTags != "" {
+		fmt.Fprintf(w, "  Build tags:         %s\n", res.BuildTags)
+	}
 	fmt.Fprintf(w, "  Stripped size:      %.2f MiB (%d bytes)\n", res.StrippedMiB, res.StrippedBytes)
 	if res.MaxMB > 0 {
 		status := "PASS"
@@ -239,14 +250,23 @@ func isInternalImportPath(importPath string) bool {
 	return false
 }
 
-func resolveFootprintTarget(dir, pkgPattern string) (*listPackage, error) {
+func buildTagFlags(tags string) []string {
+	if tags == "" {
+		return nil
+	}
+	return []string{"-tags=" + tags}
+}
+
+func resolveFootprintTarget(dir, pkgPattern, tags string) (*listPackage, error) {
 	pattern := strings.TrimSpace(pkgPattern)
 	autoSelect := pattern == "" || pattern == "."
 	if pattern == "" {
 		pattern = "."
 	}
 
-	out, err := runFootprintCmd(dir, "go", "list", "-e", "-json", pattern)
+	listArgs := append([]string{"list", "-e", "-json"}, buildTagFlags(tags)...)
+	listArgs = append(listArgs, pattern)
+	out, err := runFootprintCmd(dir, "go", listArgs...)
 	if err == nil {
 		pkgs, decErr := decodeListPackages(out)
 		if decErr != nil {
@@ -270,7 +290,9 @@ func resolveFootprintTarget(dir, pkgPattern string) (*listPackage, error) {
 	}
 
 	if autoSelect && hasDir(dir, "cmd") {
-		cmdOut, cmdErr := runFootprintCmd(dir, "go", "list", "-e", "-json", "./cmd/...")
+		cmdArgs := append([]string{"list", "-e", "-json"}, buildTagFlags(tags)...)
+		cmdArgs = append(cmdArgs, "./cmd/...")
+		cmdOut, cmdErr := runFootprintCmd(dir, "go", cmdArgs...)
 		if cmdErr == nil {
 			pkgs, decErr := decodeListPackages(cmdOut)
 			if decErr != nil {
@@ -301,7 +323,7 @@ func syntheticRequireVersion(modPath string) string {
 	return "v0.0.0"
 }
 
-func createSyntheticMain(synthDir, modDir string, mf *modfile.File, target *listPackage) error {
+func createSyntheticMain(synthDir, modDir string, mf *modfile.File, target *listPackage, tags string) error {
 	if err := os.MkdirAll(synthDir, 0755); err != nil {
 		return err
 	}
@@ -363,12 +385,12 @@ func createSyntheticMain(synthDir, modDir string, mf *modfile.File, target *list
 		}
 	}
 
-	mainSrc := synthesizeMainSource(modDir, target)
+	mainSrc := synthesizeMainSource(modDir, target, tags)
 	return os.WriteFile(filepath.Join(synthDir, "main.go"), []byte(mainSrc), 0644)
 }
 
-func synthesizeMainSource(modDir string, target *listPackage) string {
-	exprs := pickExportedAnchorExprs(modDir, target)
+func synthesizeMainSource(modDir string, target *listPackage, tags string) string {
+	exprs := pickExportedAnchorExprs(modDir, target, tags)
 	if len(exprs) == 0 {
 		return fmt.Sprintf("package main\n\nimport _ %q\n\nfunc main() {}\n", target.ImportPath)
 	}
@@ -384,11 +406,12 @@ func synthesizeMainSource(modDir string, target *listPackage) string {
 // pickExportedAnchorExprs inspects the type-checked package scope of target and
 // returns anchor expressions referencing all exported non-generic functions,
 // variables, and non-constraint types under package alias `target`.
-func pickExportedAnchorExprs(modDir string, target *listPackage) []string {
+func pickExportedAnchorExprs(modDir string, target *listPackage, tags string) []string {
 	cfg := &packages.Config{
-		Dir:  modDir,
-		Mode: packages.NeedName | packages.NeedTypes,
-		Env:  footprintEnv(),
+		Dir:        modDir,
+		Mode:       packages.NeedName | packages.NeedTypes,
+		Env:        footprintEnv(),
+		BuildFlags: buildTagFlags(tags),
 	}
 	pkgs, err := packages.Load(cfg, target.ImportPath)
 	if err != nil || len(pkgs) == 0 {

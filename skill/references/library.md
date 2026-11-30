@@ -13,7 +13,7 @@ modguard new --kind lib --dir <parent-dir> --name <lib-name> --module <go-module
 # Verify boundaries, zero ambient env reads, stdlib-only runtime, API hygiene, modernization, and out-of-repo GOWORK=off exportability
 modguard check --level strict --forbid-env --stdlib-only --forbid-subpkg-only-deps --check-api-hygiene --modernize --with-tools <lib-dir>
 
-# Guard against accidental heavyweight stdlib pull-ins and check compiled footprint
+# Guard against accidental heavyweight stdlib pull-ins and check compiled footprint (pass --tags if build tags apply)
 modguard check --level strict --forbid-transitive-import net/http,crypto/tls,database/sql <lib-dir>
 modguard footprint --max-mb 4.0 <lib-dir>
 ```

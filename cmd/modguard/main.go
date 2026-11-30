@@ -297,6 +297,7 @@ func runFootprint(args []string, stdout, stderr io.Writer) error {
 	}
 
 	pkg := fs.String("pkg", ".", "target package pattern (auto-selects first ./cmd/... main if root has no Go files)")
+	tags := fs.String("tags", "", "comma-separated Go build tags passed to go list and go build")
 	maxMB := fs.Float64("max-mb", 0, "optional maximum stripped binary size in MiB (exits 1 if exceeded)")
 	top := fs.Int("top", 10, "number of top contributing packages to display")
 
@@ -321,6 +322,7 @@ func runFootprint(args []string, stdout, stderr io.Writer) error {
 	res, err := modcheck.Footprint(modcheck.FootprintOptions{
 		Dir:   dir,
 		Pkg:   *pkg,
+		Tags:  strings.TrimSpace(*tags),
 		MaxMB: *maxMB,
 		Top:   *top,
 	})
