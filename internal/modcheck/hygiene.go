@@ -34,7 +34,8 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 
 	referenced := make(map[objKey]bool)
-	reexportedFrom := make(map[objKey]objKey)
+	reexportedVars := make(map[objKey]objKey)
+	reexportedConsts := make(map[objKey]objKey)
 	ignoredSamePkg := make(map[string]map[string]bool)
 	ignoredSelectorIdents := make(map[string]bool)
 
@@ -50,9 +51,9 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 				case *ast.GenDecl:
 					switch d.Tok {
 					case token.CONST:
-						recordConstDeclRefs(pkg, d, referenced)
+						recordConstDeclRefs(pkg, d, referenced, reexportedConsts)
 					case token.VAR:
-						recordVarDeclRefs(pkg, d, errIface, referenced, reexportedFrom)
+						recordVarDeclRefs(pkg, d, errIface, referenced, reexportedVars)
 					default:
 						recordDeclRefs(pkg, d, nil, referenced)
 					}
@@ -64,7 +65,7 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 		}
 	}
 
-	isUsedInProd := func(k objKey) bool {
+	isDirectProdUse := func(k objKey) bool {
 		if referenced[k] || ignoredSelectorIdents[k.name] {
 			return true
 		}
@@ -73,6 +74,14 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 		}
 		return false
 	}
+
+	// Propagate production usage backward across cross-package re-exports:
+	// if `pkg.Alias` re-exports `otherpkg.Target` and `pkg.Alias` is used in
+	// non-test production code, `otherpkg.Target` is actively used as well.
+	propagateReexportUses(reexportedConsts, isDirectProdUse, referenced)
+	propagateReexportUses(reexportedVars, isDirectProdUse, referenced)
+
+	isUsedInProd := isDirectProdUse
 
 	// Track which package-local enum types have at least one constant referenced
 	// in non-test production code. Pure wire/DTO/protocol enums with zero
@@ -122,7 +131,7 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 			switch sym := obj.(type) {
 			case *types.Var:
 				if strings.HasPrefix(sym.Name(), "Err") && types.Implements(sym.Type(), errIface) {
-					if !isUsedInProd(k) && !isValidReexportedSentinel(k, c.modPath, reexportedFrom, isUsedInProd) {
+					if !isUsedInProd(k) && !isValidReexport(k, c.modPath, reexportedVars, isUsedInProd) {
 						rel, line := objRelPos(c.dir, pkg.Fset, sym.Pos())
 						c.report(rel, line, "api/unused-sentinel",
 							fmt.Sprintf("exported sentinel error %s is never referenced in non-test production code", sym.Name()))
@@ -140,7 +149,7 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 				if !ok || !enumTypeHasProdUse[tk] {
 					continue
 				}
-				if !isUsedInProd(k) {
+				if !isUsedInProd(k) && !isValidReexport(k, c.modPath, reexportedConsts, isUsedInProd) {
 					rel, line := objRelPos(c.dir, pkg.Fset, sym.Pos())
 					c.report(rel, line, "api/unused-sentinel",
 						fmt.Sprintf("exported enum constant %s (%s) is never referenced in non-test production code", sym.Name(), named.Obj().Name()))
@@ -175,7 +184,29 @@ func isZeroEnumConst(cn *types.Const) bool {
 	return false
 }
 
-func isValidReexportedSentinel(start objKey, modPath string, reexportedFrom map[objKey]objKey, isUsed func(objKey) bool) bool {
+func propagateReexportUses(reexports map[objKey]objKey, isUsed func(objKey) bool, referenced map[objKey]bool) {
+	for alias := range reexports {
+		if !isUsed(alias) {
+			continue
+		}
+		seen := map[objKey]bool{alias: true}
+		cur := alias
+		for {
+			target, ok := reexports[cur]
+			if !ok {
+				break
+			}
+			referenced[target] = true
+			if seen[target] {
+				break
+			}
+			seen[target] = true
+			cur = target
+		}
+	}
+}
+
+func isValidReexport(start objKey, modPath string, reexportedFrom map[objKey]objKey, isUsed func(objKey) bool) bool {
 	seen := map[objKey]bool{start: true}
 	cur := start
 	for {
@@ -219,20 +250,38 @@ func recordDeclRefs(pkg *packages.Package, decl ast.Decl, ignoreEnumType *types.
 	})
 }
 
-// recordConstDeclRefs records references inside a `const` declaration while
-// excluding same-type enum constant references on the RHS (e.g. `B Mode = A + 1`)
-// so defining derived constants does not falsely count as executable usage.
-func recordConstDeclRefs(pkg *packages.Package, gd *ast.GenDecl, referenced map[objKey]bool) {
+// recordConstDeclRefs records references inside a `const` declaration, tracks
+// direct cross-package constant re-exports (`const Alias = otherpkg.Target`),
+// and excludes intra-package same-type enum constant references on the RHS
+// (e.g. `B Mode = A + 1`) so defining derived constants does not falsely count
+// as executable production usage.
+func recordConstDeclRefs(pkg *packages.Package, gd *ast.GenDecl, referenced map[objKey]bool, reexportedConsts map[objKey]objKey) {
 	for _, spec := range gd.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			continue
 		}
 		for i, val := range vs.Values {
+			var lhsConst *types.Const
 			var lhsType types.Type
 			if i < len(vs.Names) {
 				if def, ok := pkg.TypesInfo.Defs[vs.Names[i]].(*types.Const); ok {
+					lhsConst = def
 					lhsType = types.Unalias(def.Type())
+				}
+			}
+			if lhsConst != nil {
+				if sel, ok := val.(*ast.SelectorExpr); ok {
+					if rhsConst, ok := pkg.TypesInfo.Uses[sel.Sel].(*types.Const); ok &&
+						rhsConst.Pkg() != nil &&
+						rhsConst.Pkg().Path() != pkg.PkgPath {
+						lk, okL := makeObjKey(lhsConst)
+						rk, okR := makeObjKey(rhsConst)
+						if okL && okR {
+							reexportedConsts[lk] = rk
+							continue
+						}
+					}
 				}
 			}
 			ast.Inspect(val, func(n ast.Node) bool {

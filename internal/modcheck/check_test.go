@@ -855,6 +855,75 @@ func TestAPI(t *testing.T) {
 	}
 }
 
+func TestCheckAPIHygieneCrossPackageConstReexports(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.invalid/reexp\n\ngo 1.27.4\n",
+		"model/errors.go": `package model
+
+type Error string
+
+const (
+	InvalidCursor Error = "invalid_cursor"
+	Zombie        Error = "zombie"
+)
+`,
+		"catalog/catalog.go": `package catalog
+
+import "example.invalid/reexp/model"
+
+const (
+	InvalidCursor = model.InvalidCursor
+	Zombie        = model.Zombie
+)
+
+func Validate(cursor string) model.Error {
+	if cursor == "" {
+		return InvalidCursor
+	}
+	return ""
+}
+`,
+		"derived/derived.go": `package derived
+
+type Mode int
+
+const (
+	ModeUsed Mode = 1
+	ModeA    Mode = 10
+	ModeB    Mode = ModeA + 1
+)
+
+func Active() Mode { return ModeUsed }
+`,
+	})
+
+	res, err := Check(Options{
+		Dir:             dir,
+		Level:           LevelStandard,
+		CheckAPIHygiene: true,
+		SkipStandalone:  true,
+	})
+	if err != nil {
+		t.Fatalf("Check(reexp): %v", err)
+	}
+	joined := strings.Join(res.Problems, "\n")
+	for _, want := range []string{
+		"model/errors.go:7 [api/unused-sentinel] exported enum constant Zombie (Error)",
+		"derived/derived.go:7 [api/unused-sentinel] exported enum constant ModeA (Mode)",
+		"derived/derived.go:8 [api/unused-sentinel] exported enum constant ModeB (Mode)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+	for _, unexpected := range []string{"InvalidCursor", "ModeUsed"} {
+		if strings.Contains(joined, unexpected) {
+			t.Errorf("unexpected report mentioning %q in:\n%s", unexpected, joined)
+		}
+	}
+}
+
 func TestDiscoverModules(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
