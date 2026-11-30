@@ -17,7 +17,7 @@ func TestCLIVersionAndHelp(t *testing.T) {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 
-	for _, topic := range [][]string{{"help"}, {"help", "check"}, {"help", "new"}, {"help", "sdk"}, {"help", "sdk", "check"}, {"check", "-h"}} {
+	for _, topic := range [][]string{{"help"}, {"help", "check"}, {"help", "footprint"}, {"help", "new"}, {"help", "sdk"}, {"help", "sdk", "check"}, {"check", "-h"}, {"footprint", "-h"}} {
 		out.Reset()
 		errBuf.Reset()
 		if code := run(topic, &out, &errBuf); code != 0 {
@@ -129,5 +129,70 @@ func TestCLISkillLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "removed modguard skill") {
 		t.Fatalf("unexpected remove stdout: %q", out.String())
+	}
+}
+
+func TestCLIDiscoverHygieneAndFootprint(t *testing.T) {
+	tmp := t.TempDir()
+	var out, errBuf bytes.Buffer
+
+	if code := run([]string{"new", "--kind", "lib", "--dir", tmp, "--name", "alpha", "--module", "example.invalid/alpha"}, &out, &errBuf); code != 0 {
+		t.Fatalf("new alpha exit=%d stderr=%s", code, errBuf.String())
+	}
+	if code := run([]string{"new", "--kind", "lib", "--dir", tmp, "--name", "beta", "--module", "example.invalid/beta"}, &out, &errBuf); code != 0 {
+		t.Fatalf("new beta exit=%d stderr=%s", code, errBuf.String())
+	}
+
+	// Hidden dir module must be ignored by --discover.
+	hiddenMod := filepath.Join(tmp, ".module-check.999")
+	if err := os.MkdirAll(hiddenMod, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hiddenMod, "go.mod"), []byte("module example.invalid/hidden\n\ngo 1.27.4\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code := run([]string{
+		"check",
+		"--discover",
+		"--level", "standard",
+		"--stdlib-only",
+		"--forbid-transitive-import", "net/http,database/sql",
+		"--forbid-subpkg-only-deps",
+		"--check-api-hygiene",
+		"--modernize",
+		tmp,
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("discover check exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "example.invalid/alpha (standard) passed") || !strings.Contains(out.String(), "example.invalid/beta (standard) passed") {
+		t.Fatalf("unexpected discover stdout:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "example.invalid/hidden") {
+		t.Fatalf("hidden module should not have been discovered:\n%s", out.String())
+	}
+
+	// Footprint pass within budget.
+	alphaDir := filepath.Join(tmp, "alpha")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"footprint", "--max-mb", "10", "--top", "5", alphaDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("footprint pass exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "modguard footprint: example.invalid/alpha") || !strings.Contains(out.String(), "(PASS)") {
+		t.Fatalf("unexpected footprint stdout:\n%s", out.String())
+	}
+
+	// Footprint fails with exit 1 when budget is exceeded.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"footprint", "--max-mb", "0.01", alphaDir}, &out, &errBuf); code != 1 {
+		t.Fatalf("footprint budget fail exit=%d, want 1; stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "footprint budget exceeded") {
+		t.Fatalf("expected budget exceeded error, got stderr=%q", errBuf.String())
 	}
 }
