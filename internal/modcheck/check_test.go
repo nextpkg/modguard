@@ -27,7 +27,7 @@ func TestGenerateServicePassesStrictCheck(t *testing.T) {
 		Kind:       "service",
 		Name:       "demo-svc",
 		ModulePath: "example.invalid/demo-svc",
-		GoVersion:  "1.26.0",
+		GoVersion:  "1.27.4",
 	})
 	if err != nil {
 		t.Fatalf("GenerateModule(service): %v", err)
@@ -53,7 +53,7 @@ func TestGenerateLibPassesStrictWithToolsCheck(t *testing.T) {
 		Kind:       "lib",
 		Name:       "retry-kit",
 		ModulePath: "example.invalid/retrykit",
-		GoVersion:  "1.26.0",
+		GoVersion:  "1.27.4",
 	})
 	if err != nil {
 		t.Fatalf("GenerateModule(lib): %v", err)
@@ -78,8 +78,8 @@ func TestLevelsAndRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFiles(t, repo, map[string]string{
-		"host/go.mod": "module example.invalid/host\n\ngo 1.26.0\n",
-		"mod/go.mod":  "module example.invalid/mod\n\ngo 1.26.0\n\nreplace example.invalid/other => ../other\n",
+		"host/go.mod": "module example.invalid/host\n\ngo 1.27.4\n",
+		"mod/go.mod":  "module example.invalid/mod\n\ngo 1.27.4\n\nreplace example.invalid/other => ../other\n",
 		"mod/internal/core/core.go": `package core
 import (
 	"os"
@@ -171,7 +171,7 @@ func main() { _ = os.Getenv("FORBIDDEN_KEY") }
 func TestPublicAPILeakAndAllowInternalIn(t *testing.T) {
 	leakDir := t.TempDir()
 	writeFiles(t, leakDir, map[string]string{
-		"go.mod":                   "module example.invalid/leak\n\ngo 1.26.0\n",
+		"go.mod":                   "module example.invalid/leak\n\ngo 1.27.4\n",
 		"internal/secret/types.go": "package secret\ntype Token struct{}\n",
 		"pub.go":                   "package leak\nimport \"example.invalid/leak/internal/secret\"\nfunc Expose() secret.Token { return secret.Token{} }\n",
 		"app/app.go":               "package app\nimport \"example.invalid/leak/internal/secret\"\nfunc Run() secret.Token { return secret.Token{} }\n",
@@ -202,7 +202,7 @@ func TestPublicAPILeakAndAllowInternalIn(t *testing.T) {
 func TestLayoutRules(t *testing.T) {
 	layoutDir := t.TempDir()
 	writeFiles(t, layoutDir, map[string]string{
-		"go.mod":             "module example.invalid/layout\n\ngo 1.26.0\n",
+		"go.mod":             "module example.invalid/layout\n\ngo 1.27.4\n",
 		"pkg/foo/foo.go":     "package foo\n",
 		"bad_dir/wrong.go":   "package bad_name\n",
 		"mismatch/actual.go": "package other\n",
@@ -222,7 +222,7 @@ func TestLayoutRules(t *testing.T) {
 func TestCustomRestrictions(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		"go.mod": "module example.invalid/agent\n\ngo 1.26.0\n",
+		"go.mod": "module example.invalid/agent\n\ngo 1.27.4\n",
 		"domain/scene/scene.go": `package scene
 import _ "example.invalid/agent/internal/storage/pg"
 type runner interface{ InvokableRun() }
@@ -250,7 +250,7 @@ func Call(r runner) { r.InvokableRun() }
 func TestGCIToolSpec(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		"go.mod": "module example.invalid/gcimod\n\ngo 1.26.0\n",
+		"go.mod": "module example.invalid/gcimod\n\ngo 1.27.4\n",
 		"doc.go": "package gcimod\n",
 	})
 	fakeBin := filepath.Join(t.TempDir(), "fake-gci")
@@ -285,7 +285,7 @@ exit 2
 func TestDeepAPILeaksAndPackageVarInit(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		"go.mod":                   "module example.invalid/deep\n\ngo 1.26.0\n",
+		"go.mod":                   "module example.invalid/deep\n\ngo 1.27.4\n",
 		"internal/secret/types.go": "package secret\ntype Token struct{}\n",
 		"pub.go": `package deep
 import (
@@ -326,7 +326,7 @@ type BadGeneric[T interface{ *secret.Token }] struct{}
 func TestExcludeDirTraversalAndReservedScaffoldName(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
-		"go.mod": "module example.invalid/safe\n\ngo 1.26.0\n",
+		"go.mod": "module example.invalid/safe\n\ngo 1.27.4\n",
 		"doc.go": "package safe\n",
 	})
 	res, err := Check(Options{

@@ -29,8 +29,8 @@ func fixture(t *testing.T) string {
 	repo := filepath.Join(parent, "repo")
 	files := map[string]string{
 		".git/HEAD":                                     "ref: refs/heads/main\n",
-		"go.mod":                                        "module host\n\ngo 1.26\nrequire private.example/cfg v0.0.0\nreplace private.example/cfg => ../external\nreplace private.example/local => ./proxy\nreplace private.example/remote => github.com/example/repo/proxy v0.1.0\n",
-		"proxy/go.mod":                                  "module github.com/example/repo/proxy\n\ngo 1.26\n",
+		"go.mod":                                        "module host\n\ngo 1.27.4\nrequire private.example/cfg v0.0.0\nreplace private.example/cfg => ../external\nreplace private.example/local => ./proxy\nreplace private.example/remote => github.com/example/repo/proxy v0.1.0\n",
+		"proxy/go.mod":                                  "module github.com/example/repo/proxy\n\ngo 1.27.4\n",
 		"sdks/single/config.go":                         "package single\nimport \"private.example/cfg\"\ntype Config struct { Value cfg.Value }\n",
 		"sdks/single/types.go":                          "package single\ntype Result string\n",
 		"sdks/single/errors.go":                         "package single\n",
@@ -46,7 +46,7 @@ func fixture(t *testing.T) string {
 	for path, contents := range files {
 		writeFixture(t, repo, path, contents)
 	}
-	writeFixture(t, parent, "external/go.mod", "module private.example/cfg\n\ngo 1.26\n")
+	writeFixture(t, parent, "external/go.mod", "module private.example/cfg\n\ngo 1.27.4\n")
 	writeFixture(t, parent, "external/value.go", "package cfg\ntype Value string\n")
 	return repo
 }

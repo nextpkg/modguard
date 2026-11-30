@@ -85,7 +85,7 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--kind <service\|lib>` | `service` | Module kind |
 | `--name <name>` | — | Module directory name (lowercase letters, digits, hyphens) |
 | `--module <path>` | — | Go module path (e.g. `github.com/org/myservice`) |
-| `--go <version>` | `1.26.0` | Go version for `go.mod` |
+| `--go <version>` | `1.27.4` | Go version for `go.mod` |
 
 #### `modguard sdk check` & `modguard sdk new`
 

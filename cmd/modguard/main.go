@@ -276,7 +276,7 @@ func runNew(args []string, stdout, stderr io.Writer) error {
 	kind := fs.String("kind", "service", "module kind: service or lib")
 	name := fs.String("name", "", "module directory name (lowercase letters, digits, hyphens)")
 	modPath := fs.String("module", "", "Go module path (e.g. github.com/org/myservice)")
-	goVer := fs.String("go", "1.26.0", "Go version for go.mod")
+	goVer := fs.String("go", "1.27.4", "Go version for go.mod")
 
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {

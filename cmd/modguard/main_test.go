@@ -81,7 +81,7 @@ func TestCLISDKNewAndCheck(t *testing.T) {
 	if err := os.MkdirAll(sdksDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sdksDir, "go.mod"), []byte("module example.invalid/sdks\n\ngo 1.26.0\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(sdksDir, "go.mod"), []byte("module example.invalid/sdks\n\ngo 1.27.4\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 

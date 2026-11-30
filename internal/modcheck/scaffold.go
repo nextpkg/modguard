@@ -53,7 +53,7 @@ func GenerateModule(opts ScaffoldOptions) (string, error) {
 	}
 	goVer := strings.TrimSpace(opts.GoVersion)
 	if goVer == "" {
-		goVer = "1.26.0"
+		goVer = "1.27.4"
 	}
 	parent, err := filepath.Abs(opts.ParentDir)
 	if err != nil {

@@ -7,7 +7,7 @@
 - **Zero YAML configuration**: all rules and options are expressed via composable CLI flags (repeatable and comma-separated). Do not add config-file loaders (`.modguard.yaml`, TOML, JSON config, etc.).
 - **Zero project-specific backdoors**: never hardcode repository names, business directory names (such as `business/`), or legacy tool names (`sdkdev`) into built-in rules. Project-specific layout exceptions belong in caller-supplied CLI flags (`--forbid-layer`, `--allow-internal-in`, `--allow-import`, etc.).
 - **Minimal runtime dependencies**: keep `go.mod` limited to the Go standard library plus `golang.org/x/mod` and `golang.org/x/tools`. Do not pull in heavy CLI frameworks or assertion libraries unless strictly justified.
-- **Go version floor**: keep `go 1.26.0` compatibility in `go.mod` and scaffolds.
+- **Go version floor**: keep `go 1.27.4` compatibility in `go.mod` and scaffolds.
 
 ## Layout
 
