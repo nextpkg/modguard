@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -266,13 +267,13 @@ var DefaultWorker Worker
 	}
 }
 
-func TestAggregateNMByPackageDedupAndDictFilter(t *testing.T) {
+func TestAggregateNMByPackageDedupAndMarkers(t *testing.T) {
 	nmOut := strings.Join([]string{
 		// Duplicate addresses in the same section must only be counted once.
 		"100001000 1000 T pkg/alpha.FuncA",
 		"100001000 1000 T pkg/alpha.FuncAAlias",
-		// Compiler-generated ..dict. R symbols must be filtered out.
-		"100002000 15296 R internal/sync..dict.entry[*internal/abi.Type,interface {}]",
+		// Real ELF rodata symbol (including generic dict with accurate st_size) is counted normally.
+		"100002000 64 R pkg/gamma..dict.Box[int]",
 		// Runtime section markers must be filtered out and not swallow a real symbol at same addr.
 		"100003000 2000 R runtime.erodata",
 		"100003000 500 R pkg/beta.Table",
@@ -281,11 +282,61 @@ func TestAggregateNMByPackageDedupAndDictFilter(t *testing.T) {
 	}, "\n")
 
 	top, total := aggregateNMByPackage(nmOut, 10)
-	if total != 1500 {
-		t.Fatalf("total=%d, want 1500 (top=%+v)", total, top)
+	if total != 1564 {
+		t.Fatalf("total=%d, want 1564 (top=%+v)", total, top)
 	}
-	if len(top) != 2 || top[0].Package != "pkg/alpha" || top[0].Bytes != 1000 || top[1].Package != "pkg/beta" || top[1].Bytes != 500 {
+	if len(top) != 3 ||
+		top[0].Package != "pkg/alpha" || top[0].Bytes != 1000 ||
+		top[1].Package != "pkg/beta" || top[1].Bytes != 500 ||
+		top[2].Package != "pkg/gamma" || top[2].Bytes != 64 {
 		t.Fatalf("unexpected top packages: %+v", top)
+	}
+}
+
+func TestFootprintDefaultLinuxAndGOOSOverride(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.invalid/platformlib\n\ngo 1.27.4\n",
+		"lib.go": "package platformlib\n\nfunc Hello() string { return \"hi\" }\n",
+	})
+
+	// 1. Default (GOOS unset, CGO_ENABLED unset) targets linux (ELF).
+	t.Setenv("GOOS", "")
+	t.Setenv("CGO_ENABLED", "0")
+	defaultRes, err := Footprint(FootprintOptions{Dir: dir, Pkg: ".", Top: 5})
+	if err != nil {
+		t.Fatalf("Footprint(default linux): %v", err)
+	}
+	if defaultRes.TargetOS != "linux" {
+		t.Fatalf("TargetOS = %q, want linux", defaultRes.TargetOS)
+	}
+	if defaultRes.TargetArch == "" {
+		t.Fatal("expected non-empty TargetArch")
+	}
+	var report bytes.Buffer
+	FormatFootprint(&report, defaultRes)
+	if !strings.Contains(report.String(), "Target:             linux/"+defaultRes.TargetArch) {
+		t.Fatalf("expected Target line in report:\n%s", report.String())
+	}
+
+	// 2. Explicit GOOS override is honored.
+	t.Setenv("GOOS", runtime.GOOS)
+	overrideRes, err := Footprint(FootprintOptions{Dir: dir, Pkg: ".", Top: 5})
+	if err != nil {
+		t.Fatalf("Footprint(GOOS=%s): %v", runtime.GOOS, err)
+	}
+	if overrideRes.TargetOS != runtime.GOOS {
+		t.Fatalf("TargetOS = %q, want %s", overrideRes.TargetOS, runtime.GOOS)
+	}
+
+	// 3. Explicit CGO_ENABLED=1 with unset GOOS does not force GOOS=linux.
+	t.Setenv("CGO_ENABLED", "1")
+	t.Setenv("GOOS", "")
+	env := footprintEnv()
+	for _, kv := range env {
+		if kv == "GOOS=linux" {
+			t.Fatalf("footprintEnv() must not force GOOS=linux when CGO_ENABLED=1")
+		}
 	}
 }
 

@@ -292,7 +292,7 @@ func runFootprint(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("modguard footprint", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: modguard footprint [flags] [dir]\n\nAnalyze compiled binary footprint for a Go library or CLI module (default: .).\nDefaults to CGO_ENABLED=0 unless CGO_ENABLED is already set in the environment.\n\nFlags:\n")
+		fmt.Fprintf(stderr, "Usage: modguard footprint [flags] [dir]\n\nAnalyze compiled binary footprint for a Go library or CLI module (default: .).\nDefaults to CGO_ENABLED=0 and GOOS=linux (ELF) for deterministic sizes and true st_size\nsymbol attribution across macOS and Linux CI; override via GOOS, GOARCH, or CGO_ENABLED.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 

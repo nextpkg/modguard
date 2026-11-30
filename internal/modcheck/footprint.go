@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,8 @@ type PackageFootprint struct {
 type FootprintResult struct {
 	ModulePath        string
 	TargetPackage     string
+	TargetOS          string
+	TargetArch        string
 	IsMain            bool
 	BuildTags         string
 	StrippedBytes     int64
@@ -185,6 +188,8 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 
 	topPkgs, totalSymBytes := aggregateNMByPackage(nmOut, opts.Top)
 
+	targetOS, targetArch := resolveFootprintPlatform(dir)
+
 	var heavy []string
 	if !isMain {
 		heavy = findHeavyweightStdlib(target.Imports, target.Deps)
@@ -193,6 +198,8 @@ func Footprint(opts FootprintOptions) (FootprintResult, error) {
 	res := FootprintResult{
 		ModulePath:        modPath,
 		TargetPackage:     target.ImportPath,
+		TargetOS:          targetOS,
+		TargetArch:        targetArch,
 		IsMain:            isMain,
 		BuildTags:         tags,
 		StrippedBytes:     strippedBytes,
@@ -213,6 +220,9 @@ func FormatFootprint(w io.Writer, res FootprintResult) {
 		kind = "main"
 	}
 	fmt.Fprintf(w, "modguard footprint: %s (%s)\n", res.TargetPackage, kind)
+	if res.TargetOS != "" && res.TargetArch != "" {
+		fmt.Fprintf(w, "  Target:             %s/%s\n", res.TargetOS, res.TargetArch)
+	}
 	if res.BuildTags != "" {
 		fmt.Fprintf(w, "  Build tags:         %s\n", res.BuildTags)
 	}
@@ -501,11 +511,6 @@ func aggregateNMByPackage(nmOutput string, topN int) ([]PackageFootprint, int64)
 			continue
 		}
 		symName := strings.Join(fields[3:], " ")
-		// Exclude compiler-generated generic dictionary rodata symbols which absorb
-		// unnamed Mach-O rodata gaps in `go tool nm -size` address-delta sizing.
-		if section == "R" && strings.Contains(symName, "..dict.") {
-			continue
-		}
 		pkg := extractPackageFromSymbol(symName)
 		if pkg == "" {
 			continue
@@ -584,10 +589,42 @@ func findHeavyweightStdlib(imports, deps []string) []string {
 
 func footprintEnv() []string {
 	env := append(os.Environ(), "GOWORK=off")
-	if _, ok := os.LookupEnv("CGO_ENABLED"); !ok {
+	cgoVal, cgoSet := os.LookupEnv("CGO_ENABLED")
+	if !cgoSet {
 		env = append(env, "CGO_ENABLED=0")
 	}
+	effectiveCGO0 := !cgoSet || strings.TrimSpace(cgoVal) == "0"
+	if goos, goosSet := os.LookupEnv("GOOS"); (!goosSet || strings.TrimSpace(goos) == "") && effectiveCGO0 {
+		env = append(env, "GOOS=linux")
+	}
 	return env
+}
+
+func resolveFootprintPlatform(dir string) (string, string) {
+	if out, err := runFootprintCmd(dir, "go", "env", "GOOS", "GOARCH"); err == nil {
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) >= 2 {
+			goos := strings.TrimSpace(lines[0])
+			goarch := strings.TrimSpace(lines[1])
+			if goos != "" && goarch != "" {
+				return goos, goarch
+			}
+		}
+	}
+	goos := strings.TrimSpace(os.Getenv("GOOS"))
+	if goos == "" {
+		cgoVal, cgoSet := os.LookupEnv("CGO_ENABLED")
+		if !cgoSet || strings.TrimSpace(cgoVal) == "0" {
+			goos = "linux"
+		} else {
+			goos = runtime.GOOS
+		}
+	}
+	goarch := strings.TrimSpace(os.Getenv("GOARCH"))
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	return goos, goarch
 }
 
 func runFootprintCmd(dir, bin string, args ...string) (string, error) {
