@@ -4,6 +4,8 @@
 
 ## Install
 
+Requires Go 1.27.4 or newer.
+
 ```sh
 go install github.com/nextpkg/modguard/cmd/modguard@latest
 ```
@@ -11,7 +13,7 @@ go install github.com/nextpkg/modguard/cmd/modguard@latest
 Or run a pinned version directly without installing:
 
 ```sh
-go run github.com/nextpkg/modguard/cmd/modguard@v0.1.0 check --level strict .
+go run github.com/nextpkg/modguard/cmd/modguard@v0.3.2 check --level strict .
 ```
 
 ## Why `modguard`
@@ -85,7 +87,7 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--kind <service\|lib>` | `service` | Module kind |
 | `--name <name>` | — | Module directory name (lowercase letters, digits, hyphens) |
 | `--module <path>` | — | Go module path (e.g. `github.com/org/myservice`) |
-| `--go <version>` | `1.26.0` | Go version for `go.mod` |
+| `--go <version>` | `1.27.4` | Go version for `go.mod` |
 
 #### `modguard sdk check` & `modguard sdk new`
 

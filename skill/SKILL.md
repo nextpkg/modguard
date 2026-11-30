@@ -29,7 +29,10 @@ modguard skill remove /path/to/repo
 # Check one or more standalone modules (strict includes out-of-repo GOWORK=off export test)
 modguard check --level strict ./service-a ./service-b
 
-# Check a pure library with zero direct env reads + formatting/vet
+# Check a pure library with zero direct env reads + full lint and security suite
+modguard check --level strict --forbid-env --all-tools --security .
+
+# Or run lightweight gofmt + go vet only
 modguard check --level strict --forbid-env --with-tools .
 
 # Scaffold a compliant standalone service or library

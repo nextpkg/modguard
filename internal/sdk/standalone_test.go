@@ -12,7 +12,7 @@ func TestStandaloneConsumerUsesOnlyCopiedSDK(t *testing.T) {
 	t.Setenv("GOPROXY", "off")
 	t.Setenv("GOWORK", "off")
 	dir := filepath.Join(root, "sdks")
-	writeFixture(t, dir, "go.mod", "module example.org/sdk\n\ngo 1.26\n")
+	writeFixture(t, dir, "go.mod", "module example.org/sdk\n\ngo 1.27.4\n")
 	if err := generate(dir, "single", "voice", "Transcribe", ""); err != nil {
 		t.Fatal(err)
 	}
