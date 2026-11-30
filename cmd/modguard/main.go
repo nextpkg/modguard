@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -20,10 +21,11 @@ import (
 // version can be overridden at build time via -ldflags "-X main.version=v0.1.0".
 var version = ""
 
-const usageText = `modguard — Go module boundary guard, standalone export verifier, and SDK scaffold CLI
+const usageText = `modguard — Go module boundary guard, standalone export verifier, footprint analyzer, and SDK scaffold CLI
 
 Usage:
   modguard check [flags] [dir ...]          Check one or more standalone Go modules (default: .)
+  modguard footprint [flags] [dir]          Analyze compiled binary footprint for a Go library or CLI (default: .)
   modguard new [flags]                      Scaffold a standalone Go service or library module
   modguard sdk check [flags] [dir]          Check an SDK collection and standalone consumer tests (default: .)
   modguard sdk new [flags] [dir]            Scaffold a multi- or single-provider Go SDK (default: .)
@@ -70,6 +72,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "check":
 		err = runCheck(args[1:], stdout, stderr)
+	case "footprint":
+		err = runFootprint(args[1:], stdout, stderr)
 	case "new":
 		err = runNew(args[1:], stdout, stderr)
 	case "sdk":
@@ -122,6 +126,9 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 	case "check":
 		_ = runCheck([]string{"-h"}, stdout, stdout)
 		return 0
+	case "footprint":
+		_ = runFootprint([]string{"-h"}, stdout, stdout)
+		return 0
 	case "new":
 		_ = runNew([]string{"-h"}, stdout, stdout)
 		return 0
@@ -173,9 +180,10 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	}
 
 	levelStr := fs.String("level", "standard", "strictness level: relaxed, standard, or strict")
-	var allowImport, forbidImport, onlyImportIn, forbidLayer, forbidCall, allowEnv, allowInternalIn, excludeDirTest stringList
+	var allowImport, forbidImport, forbidTransitiveImport, onlyImportIn, forbidLayer, forbidCall, allowEnv, allowInternalIn, excludeDirTest stringList
 	fs.Var(&allowImport, "allow-import", "repo module prefix allowed to be imported (repeatable or CSV)")
 	fs.Var(&forbidImport, "forbid-import", "extra forbidden import prefix in non-test files (repeatable or CSV)")
+	fs.Var(&forbidTransitiveImport, "forbid-transitive-import", "forbidden transitive import prefix in non-test packages (repeatable or CSV)")
 	fs.Var(&onlyImportIn, "only-import-in", "restrict import prefix to dir: pkgPrefix=dirPrefix (repeatable or CSV)")
 	fs.Var(&forbidLayer, "forbid-layer", "forbid internal layer import: fromDir:toDir (repeatable or CSV)")
 	fs.Var(&forbidCall, "forbid-call", "forbidden direct selector function/method name (repeatable or CSV)")
@@ -183,6 +191,11 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	forbidEnv := fs.Bool("forbid-env", false, "forbid all os.Getenv/os.LookupEnv/os.Environ calls in non-test files")
 	fs.Var(&allowInternalIn, "allow-internal-in", "module-local dir prefix exempted from api/no-internal-leak (repeatable or CSV)")
 	fs.Var(&excludeDirTest, "exclude-dir-test", "extra standalone test after removing dir: dir:pkgPattern (repeatable or CSV)")
+	stdlibOnly := fs.Bool("stdlib-only", false, "forbid non-stdlib transitive dependencies in non-test packages")
+	forbidSubpkgOnlyDeps := fs.Bool("forbid-subpkg-only-deps", false, "forbid direct go.mod dependencies used only by a single non-root, non-internal, non-main subpackage subtree")
+	checkAPIHygiene := fs.Bool("check-api-hygiene", false, "opt-in check for unused exported sentinels/enums and non-deprecated redundant aliases (omit on shared contract/SDK modules exporting errors for external callers)")
+	discover := fs.Bool("discover", false, "recursively discover all go.mod directories under target dir(s) (skips .git, vendor, testdata, node_modules, hidden dirs)")
+	modernize := fs.Bool("modernize", false, "run native go fix -diff ./... modernization check")
 	skipStandalone := fs.Bool("skip-standalone", false, "skip out-of-repo standalone export tests at strict level")
 	withTools := fs.Bool("with-tools", false, "also run gofmt and go vet")
 	allTools := fs.Bool("all-tools", false, "run gofmt, go vet, gci, staticcheck, and deadcode using verified pinned versions")
@@ -196,9 +209,6 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	dirs, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
-	}
-	if len(dirs) == 0 {
-		dirs = []string{"."}
 	}
 	level, err := modcheck.ParseLevel(*levelStr)
 	if err != nil {
@@ -216,30 +226,44 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return usageError{fmt.Sprintf("invalid --exclude-dir-test: %v", err)}
 	}
+	if len(dirs) == 0 {
+		dirs = []string{"."}
+	}
+	if *discover {
+		dirs, err = modcheck.DiscoverModules(dirs)
+		if err != nil {
+			return err
+		}
+	}
 
 	var failed []string
 	for _, dir := range dirs {
 		opts := modcheck.Options{
-			Dir:             dir,
-			Level:           level,
-			AllowImports:    allowImport,
-			ForbidImports:   forbidImport,
-			OnlyImportIn:    onlyIn,
-			ForbidLayers:    layers,
-			ForbidCalls:     forbidCall,
-			AllowEnv:        allowEnv,
-			ForbidEnv:       *forbidEnv,
-			AllowInternalIn: allowInternalIn,
-			ExcludeDirTests: excludeTests,
-			SkipStandalone:  *skipStandalone,
-			WithTools:       *withTools,
-			AllTools:        *allTools,
-			Security:        *security,
-			GCISpec:         strings.TrimSpace(*gci),
-			StaticcheckSpec: strings.TrimSpace(*staticcheck),
-			DeadcodeSpec:    strings.TrimSpace(*deadcode),
-			GovulncheckSpec: strings.TrimSpace(*govulncheck),
-			GosecSpec:       strings.TrimSpace(*gosec),
+			Dir:                     dir,
+			Level:                   level,
+			AllowImports:            allowImport,
+			ForbidImports:           forbidImport,
+			ForbidTransitiveImports: forbidTransitiveImport,
+			OnlyImportIn:            onlyIn,
+			ForbidLayers:            layers,
+			ForbidCalls:             forbidCall,
+			AllowEnv:                allowEnv,
+			ForbidEnv:               *forbidEnv,
+			AllowInternalIn:         allowInternalIn,
+			ExcludeDirTests:         excludeTests,
+			StdlibOnly:              *stdlibOnly,
+			ForbidSubpkgOnlyDeps:    *forbidSubpkgOnlyDeps,
+			CheckAPIHygiene:         *checkAPIHygiene,
+			Modernize:               *modernize,
+			SkipStandalone:          *skipStandalone,
+			WithTools:               *withTools,
+			AllTools:                *allTools,
+			Security:                *security,
+			GCISpec:                 strings.TrimSpace(*gci),
+			StaticcheckSpec:         strings.TrimSpace(*staticcheck),
+			DeadcodeSpec:            strings.TrimSpace(*deadcode),
+			GovulncheckSpec:         strings.TrimSpace(*govulncheck),
+			GosecSpec:               strings.TrimSpace(*gosec),
 		}
 		result, err := modcheck.Check(opts)
 		if err != nil {
@@ -260,6 +284,54 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	}
 	if len(failed) > 0 {
 		return fmt.Errorf("modguard check failed: %s", strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+func runFootprint(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("modguard footprint", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: modguard footprint [flags] [dir]\n\nAnalyze compiled binary footprint for a Go library or CLI module (default: .).\nDefaults to CGO_ENABLED=0 and GOOS=linux (ELF) for deterministic sizes and true st_size\nsymbol attribution across macOS and Linux CI; override via GOOS, GOARCH, or CGO_ENABLED.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+
+	pkg := fs.String("pkg", ".", "target package pattern (auto-selects first ./cmd/... main if root has no Go files)")
+	tags := fs.String("tags", "", "comma-separated Go build tags passed to go list and go build")
+	maxMB := fs.Float64("max-mb", 0, "optional maximum stripped binary size in MiB (exits 1 if exceeded)")
+	top := fs.Int("top", 10, "number of top contributing packages to display")
+
+	pos, err := parseFlagsInterleaved(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usageError{fmt.Sprintf("expected at most one module directory, got %d arguments", len(pos))}
+	}
+	dir := "."
+	if len(pos) == 1 {
+		dir = pos[0]
+	}
+	if math.IsNaN(*maxMB) || math.IsInf(*maxMB, 0) || *maxMB < 0 {
+		return usageError{fmt.Sprintf("invalid --max-mb %v: must be a finite number >= 0", *maxMB)}
+	}
+	if *top < 0 {
+		return usageError{fmt.Sprintf("invalid --top %d: must be >= 0", *top)}
+	}
+
+	res, err := modcheck.Footprint(modcheck.FootprintOptions{
+		Dir:   dir,
+		Pkg:   *pkg,
+		Tags:  strings.TrimSpace(*tags),
+		MaxMB: *maxMB,
+		Top:   *top,
+	})
+	if err != nil {
+		return err
+	}
+	modcheck.FormatFootprint(stdout, res)
+	if res.BudgetExceeded {
+		return fmt.Errorf("footprint budget exceeded: %.2f MiB > %.2f MiB (--max-mb)", res.StrippedMiB, res.MaxMB)
 	}
 	return nil
 }

@@ -29,11 +29,21 @@ modguard skill remove /path/to/repo
 # Check one or more standalone modules (strict includes out-of-repo GOWORK=off export test)
 modguard check --level strict ./service-a ./service-b
 
-# Check a pure library with zero direct env reads + full lint and security suite
-modguard check --level strict --forbid-env --all-tools --security .
+# Auto-discover and check every module in a monorepo
+modguard check --level strict --discover .
+
+# Check a pure library: zero direct env reads, stdlib-only runtime, no heavy IO pull-in, API hygiene, modernize, full lint + security
+modguard check --level strict --forbid-env --stdlib-only \
+  --forbid-transitive-import net/http,database/sql \
+  --forbid-subpkg-only-deps --check-api-hygiene --modernize \
+  --all-tools --security .
 
 # Or run lightweight gofmt + go vet only
 modguard check --level strict --forbid-env --with-tools .
+
+# Measure compiled binary footprint and enforce a CI size budget
+modguard footprint --max-mb 4.0 --top 10 .
+modguard footprint --pkg ./cmd/mycli --tags nomsgpack --max-mb 12.0 .
 
 # Scaffold a compliant standalone service or library
 modguard new --kind service --dir ./services --name billing --module github.com/org/repo/services/billing
@@ -62,7 +72,17 @@ Static analysis cannot judge domain semantics. Always review these explicitly:
 - **Small interfaces & no pass-through bloat**: accept small interfaces, return concrete types; do not invent single-implementation mega-interfaces or empty pass-through layers solely for symmetry.
 - **Error & logging boundaries**: never leak raw SQL, vendor payloads, or secrets into external error messages; wrap errors with `%w` and log once at the handling boundary.
 - **Behavior-driven tests**: test observable contracts and failure modes (timeouts, cancellation, invalid input, upstream errors); do not test mocks against themselves or treat offline fakes as live integration verification.
-- **Wire every new module into CI**: every new service, library, or SDK collection must expose a module-level `check`/`verify` target and be wired into (or auto-discovered by) the repository's top-level `verify` / CI gate so newly added modules are never silently skipped.
+- **Wire every new module into CI**: every new service, library, or SDK collection must expose a module-level `check`/`verify` target and be wired into (or auto-discovered via `modguard check --discover`) the repository's top-level `verify` / CI gate so newly added modules are never silently skipped.
+
+## Anti-Bloat & Minimalism Red Lines
+
+Keep Go modules lean, composable, and free of accidental transitive weight:
+
+- **IO-abstract core**: keep core library root packages focused on pure in-memory data structures, codecs, and interfaces (`io.Reader`, `fs.FS`, injected callbacks) rather than pulling `net/http`, `database/sql`, or disk/network side effects into the root dependency closure. Guard with `--stdlib-only` and `--forbid-transitive-import net/http,database/sql`.
+- **No peripheral adapter pollution in shared `go.mod`**: never add a third-party dependency to a shared module's `go.mod` solely for one optional subpackage/adapter; extract peripheral adapters into their own `go.mod` or drop the dependency. Enforce with `--forbid-subpkg-only-deps` (skips `internal/` and `package main`).
+- **Single-engine principle**: maintain one canonical internal engine rather than duplicating parallel cores or near-identical execution paths across subpackages.
+- **Zero zombie exported sentinels & redundant aliases**: in self-contained libraries and services, every exported `var Err...` sentinel error (outside external re-exports) and every non-zero member of an in-module-used typed `const` enum must be actively produced or checked in non-test production code, and do not keep un-deprecated redundant exported same-package wrapper aliases that merely forward identical parameters. Enforce with `--check-api-hygiene` (opt-in; **omit** on shared contract, protocol, or SDK interface modules whose exported `Err...` sentinels are meant to be returned by external downstream modules rather than produced inside the module itself).
+- **Continuous modernization & binary budget discipline**: run `--modernize` (native `go fix -diff ./...`) to keep idioms current without extra tooling, and gate library/CLI binary bloat with `modguard footprint --max-mb <budget>` (defaults to `CGO_ENABLED=0 GOOS=linux` for deterministic ELF sizes and true `st_size` symbol attribution; override via `GOOS`/`GOARCH`/`CGO_ENABLED`).
 
 ## Skill Self-Maintenance & Tool Feedback
 

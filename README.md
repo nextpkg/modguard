@@ -22,15 +22,17 @@ Standard Go tools (`gofmt`, `go vet`, `staticcheck`, `deadcode`, `govulncheck`, 
 
 - **True module independence**: blocks local `replace` directives, relative imports, symlinks, and accidental cross-module imports inside monorepos; at `strict` level, copies the module into an out-of-repo temp directory and runs `GOWORK=off go test -mod=readonly -count=1 ./...`.
 - **Package hygiene**: blocks redundant top-level `pkg/` directories, generic trash package names (`util`, `utils`, `common`, `helper`, `helpers`, `misc`, `shared`, `pkg`), non-idiomatic package names, package/directory mismatches, and `init()` side effects (`os.Getenv`, `net.Dial`, `http.Get`, `sql.Open`) in non-`main` packages.
-- **API encapsulation**: uses `go/types` to catch exported types, functions, fields, generics, and interfaces leaking `internal/` types.
-- **Composable CLI rules**: compose `--allow-import`, `--forbid-import`, `--only-import-in`, `--forbid-layer`, `--forbid-call`, `--allow-env`, `--forbid-env`, `--allow-internal-in`, and `--exclude-dir-test` directly in your `Makefile` or CI scripts — no YAML schema to maintain.
-- **Optional tool orchestration**: run `gofmt` + `go vet` via `--with-tools`, run the full lint suite (`gofmt`, `go vet`, `gci`, `staticcheck`, `deadcode`) via `--all-tools`, or run security scans (`govulncheck`, `gosec`) via `--security`. Each tool can also be enabled or version-overridden individually (`--gci`, `--staticcheck`, `--deadcode`, `--govulncheck`, `--gosec`, accepting `auto`, a binary in `PATH`, or `pkg@version`).
+- **API encapsulation & hygiene**: uses `go/types` to catch exported types, functions, fields, generics, and interfaces leaking `internal/` types, plus `--check-api-hygiene` to catch unused exported sentinel errors/enum constants and redundant same-package exported function aliases.
+- **Transitive dependency & bloat guards**: enforce zero-dependency non-test packages (`--stdlib-only`), forbid transitive imports with shortest-chain diagnostics (`--forbid-transitive-import`), catch peripheral subpackage dependencies polluting a shared `go.mod` (`--forbid-subpkg-only-deps`), auto-discover every module in a monorepo (`--discover`), and enforce binary size budgets with `modguard footprint`.
+- **Composable CLI rules**: compose `--allow-import`, `--forbid-import`, `--forbid-transitive-import`, `--only-import-in`, `--forbid-layer`, `--forbid-call`, `--allow-env`, `--forbid-env`, `--allow-internal-in`, `--exclude-dir-test`, `--stdlib-only`, `--forbid-subpkg-only-deps`, `--check-api-hygiene`, `--discover`, and `--modernize` directly in your `Makefile` or CI scripts — no YAML schema to maintain.
+- **Optional tool orchestration**: run `gofmt` + `go vet` via `--with-tools`, native `go fix -diff ./...` via `--modernize`, the full lint suite (`gofmt`, `go vet`, `gci`, `staticcheck`, `deadcode`) via `--all-tools`, or security scans (`govulncheck`, `gosec`) via `--security`. Each tool can also be enabled or version-overridden individually (`--gci`, `--staticcheck`, `--deadcode`, `--govulncheck`, `--gosec`, accepting `auto`, a binary in `PATH`, or `pkg@version`).
 - **SDK verification & scaffolding**: `modguard sdk check` validates multi- and single-provider Go SDK layouts, SSA supplier contract compliance, zero `internal/` re-exports, and out-of-repo instrumented external consumer tests.
 
 ## Commands
 
 ```text
 modguard check [flags] [dir ...]          Check one or more standalone Go modules (default: .)
+modguard footprint [flags] [dir]          Analyze compiled binary footprint for a Go library or CLI (default: .)
 modguard new [flags]                      Scaffold a standalone Go service or library module
 modguard sdk check [flags] [dir]          Check an SDK collection and standalone consumer tests (default: .)
 modguard sdk new [flags] [dir]            Scaffold a multi- or single-provider Go SDK (default: .)
@@ -62,6 +64,7 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--level <level>` | `standard` | Strictness level: `relaxed`, `standard`, or `strict` |
 | `--allow-import <prefix>` | — | Repo module prefix allowed to be imported *(repeatable / CSV)* |
 | `--forbid-import <prefix>` | — | Extra forbidden import prefix in non-test files *(repeatable / CSV)* |
+| `--forbid-transitive-import <prefix>` | — | Forbidden transitive import prefix in non-test packages, reporting shortest import chain (`[import/forbidden-transitive]`) *(repeatable / CSV)* |
 | `--only-import-in <pkgPrefix=dirPrefix>` | — | Restrict an import prefix to a specific module-local directory *(repeatable / CSV)* |
 | `--forbid-layer <fromDir:toDir>` | — | Forbid internal layer imports from `fromDir` to `toDir` *(repeatable / CSV)* |
 | `--forbid-call <name>` | — | Forbidden direct selector function/method name in non-test files *(repeatable / CSV)* |
@@ -69,6 +72,11 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--forbid-env` | `false` | Forbid all `os.Getenv`, `os.LookupEnv`, and `os.Environ` calls in non-test files |
 | `--allow-internal-in <dirPrefix>` | — | Module-local directory prefix exempted from `api/no-internal-leak` *(repeatable / CSV)* |
 | `--exclude-dir-test <dir:pkgPattern>` | — | Extra out-of-repo standalone test after removing `dir` *(repeatable / CSV)* |
+| `--stdlib-only` | `false` | Forbid non-stdlib transitive dependencies in non-test packages (`[deps/stdlib-only]`; test-only deps in `go.mod` remain allowed) |
+| `--forbid-subpkg-only-deps` | `false` | Forbid direct `go.mod` dependencies unused by root and confined to a single non-root, non-`internal/`, non-`main` subpackage subtree (`[mod/subpkg-only-dep]`) |
+| `--check-api-hygiene` | `false` | Opt-in check for unused exported sentinel errors and partial-zombie typed enum constants (`[api/unused-sentinel]`, exempting external re-exports, zero values, `//go:build` ignored-file references, and pure wire enums with zero in-module production uses) plus non-`Deprecated:` redundant same-package exported function aliases (`[api/redundant-alias]`); omit on shared contract/SDK modules whose exported `Err...` sentinels are returned only by external modules |
+| `--discover` | `false` | Recursively discover all `go.mod` directories under target dir(s) in deterministic sorted order (skipping `.git`, `vendor`, `testdata`, `node_modules`, and hidden dirs) |
+| `--modernize` | `false` | Run native `GOWORK=off go fix -diff ./...` modernization check (`[tools/modernize]`) |
 | `--skip-standalone` | `false` | Skip out-of-repo standalone export tests at `strict` level |
 | `--with-tools` | `false` | Also run `gofmt` and `go vet` |
 | `--all-tools` | `false` | Run `gofmt`, `go vet`, `gci`, `staticcheck`, and `deadcode` using verified pinned versions |
@@ -78,6 +86,17 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--deadcode <spec>` | `""` | Run `deadcode ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
 | `--govulncheck <spec>` | `""` | Run `govulncheck ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
 | `--gosec <spec>` | `""` | Run `gosec -quiet -exclude=G104 ./...` (`auto`, binary in `PATH`, or `pkg@version`) |
+
+#### `modguard footprint [flags] [dir]`
+
+Defaults to `CGO_ENABLED=0` and `GOOS=linux` (ELF) when unset, producing deterministic Linux CI binary sizes and true ELF `st_size` symbol attribution across macOS and Linux. Override via `GOOS`, `GOARCH`, or `CGO_ENABLED` in the caller's environment.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--pkg <pattern>` | `.` | Target package pattern (auto-selects first `./cmd/...` `main` package if root has no non-test Go files; non-`main` `internal/` targets are rejected) |
+| `--tags <tags>` | `""` | Comma-separated Go build tags passed consistently to `go list`, `go build`, and symbol inspection |
+| `--max-mb <float>` | `0` | Optional stripped binary size budget in MiB (finite number `>= 0`); exits 1 if exceeded |
+| `--top <int>` | `10` | Number of top contributing packages to display from `go tool nm -size` |
 
 #### `modguard new [flags]`
 
@@ -117,8 +136,18 @@ modguard check --level strict ./gateway ./worker
 # Enforce an exact environment variable allowlist
 modguard check --level strict --allow-env PORT,LOG_LEVEL ./egress
 
-# Pure library: forbid all direct env reads and run full lint + security suite
-modguard check --level strict --forbid-env --all-tools --security .
+# Pure library: zero third-party runtime deps, no net/http pull-in, API hygiene, modernization, and full lint + security
+modguard check --level strict --forbid-env --stdlib-only \
+  --forbid-transitive-import net/http,database/sql \
+  --forbid-subpkg-only-deps --check-api-hygiene --modernize \
+  --all-tools --security .
+
+# Auto-discover and check every Go module in a monorepo
+modguard check --level strict --discover .
+
+# Measure compiled binary footprint and enforce a CI size budget
+modguard footprint --max-mb 4.0 --top 10 .
+modguard footprint --pkg ./cmd/mycli --tags nomsgpack --max-mb 12.0 .
 
 # Enforce layered isolation and restricted third-party SDK usage
 modguard check --level strict \

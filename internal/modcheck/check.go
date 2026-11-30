@@ -58,26 +58,31 @@ type Pair struct {
 
 // Options configures a module boundary check.
 type Options struct {
-	Dir             string
-	Level           Level
-	AllowImports    []string
-	ForbidImports   []string
-	OnlyImportIn    map[string]string
-	ForbidLayers    []Pair
-	ForbidCalls     []string
-	AllowEnv        []string
-	ForbidEnv       bool
-	AllowInternalIn []string
-	ExcludeDirTests []Pair
-	SkipStandalone  bool
-	WithTools       bool
-	AllTools        bool
-	Security        bool
-	GCISpec         string
-	StaticcheckSpec string
-	DeadcodeSpec    string
-	GovulncheckSpec string
-	GosecSpec       string
+	Dir                     string
+	Level                   Level
+	AllowImports            []string
+	ForbidImports           []string
+	ForbidTransitiveImports []string
+	OnlyImportIn            map[string]string
+	ForbidLayers            []Pair
+	ForbidCalls             []string
+	AllowEnv                []string
+	ForbidEnv               bool
+	AllowInternalIn         []string
+	ExcludeDirTests         []Pair
+	StdlibOnly              bool
+	ForbidSubpkgOnlyDeps    bool
+	CheckAPIHygiene         bool
+	Modernize               bool
+	SkipStandalone          bool
+	WithTools               bool
+	AllTools                bool
+	Security                bool
+	GCISpec                 string
+	StaticcheckSpec         string
+	DeadcodeSpec            string
+	GovulncheckSpec         string
+	GosecSpec               string
 }
 
 // Result holds the checked module path and any reported violations.
@@ -203,17 +208,29 @@ func Check(opts Options) (Result, error) {
 		return Result{}, err
 	}
 
-	// 4. Standard+: public API internal-type leak check via go/types.
-	if opts.Level.atLeast(LevelStandard) {
-		if err := c.checkPublicAPILeaks(); err != nil {
+	// 4. Transitive dependency and subpackage-only dependency rules.
+	if err := c.checkDependencyRules(mf); err != nil {
+		return Result{}, err
+	}
+
+	// 5. Type-checked rules: public API internal-type leak check (Standard+) and API hygiene (--check-api-hygiene).
+	if opts.Level.atLeast(LevelStandard) || opts.CheckAPIHygiene {
+		pkgs, err := c.loadModulePackages()
+		if err != nil {
 			return Result{}, err
+		}
+		if opts.Level.atLeast(LevelStandard) {
+			c.checkPublicAPILeaks(pkgs)
+		}
+		if opts.CheckAPIHygiene {
+			c.checkAPIHygiene(pkgs)
 		}
 	}
 
-	// 5. Optional external tool checks (--with-tools or explicit tool flags).
+	// 6. Optional external and native tool checks (--with-tools, --modernize, or explicit tool flags).
 	c.runExternalTools()
 
-	// 6. Strict (or explicit --exclude-dir-test), unless --skip-standalone: out-of-repo standalone export verification.
+	// 7. Strict (or explicit --exclude-dir-test), unless --skip-standalone: out-of-repo standalone export verification.
 	runStandalone := (opts.Level.atLeast(LevelStrict) || len(opts.ExcludeDirTests) > 0) && !opts.SkipStandalone
 	if runStandalone && len(c.problems) == 0 {
 		if err := checkStandaloneModule(dir, repo, modPath, opts.ExcludeDirTests); err != nil {
@@ -450,16 +467,16 @@ func (c *checker) checkEnvCall(fset *token.FileSet, rel string, call *ast.CallEx
 	}
 }
 
-func (c *checker) checkPublicAPILeaks() error {
+func (c *checker) loadModulePackages() ([]*packages.Package, error) {
 	cfg := &packages.Config{
 		Dir:  c.dir,
 		Mode: packages.LoadSyntax,
 		Env:  append(os.Environ(), "GOWORK=off"),
 	}
-	pkgs, err := packages.Load(cfg, "./...")
-	if err != nil {
-		return err
-	}
+	return packages.Load(cfg, "./...")
+}
+
+func (c *checker) checkPublicAPILeaks(pkgs []*packages.Package) {
 	for _, pkg := range pkgs {
 		if pkg.IllTyped || pkg.Types == nil || pkg.Name == "main" {
 			continue
@@ -490,7 +507,6 @@ func (c *checker) checkPublicAPILeaks() error {
 			}
 		}
 	}
-	return nil
 }
 
 func findInternalType(t types.Type, modPath, internalPrefix string, seen map[types.Type]bool) string {
@@ -595,6 +611,13 @@ func (c *checker) runExternalTools() {
 		}
 		if _, err := runCmd(c.dir, "go", "vet", "./..."); err != nil {
 			c.report(".", 0, "tools/vet", err.Error())
+		}
+	}
+	if c.opts.Modernize {
+		if out, err := runCmd(c.dir, "go", "fix", "-diff", "./..."); err != nil {
+			c.report(".", 0, "tools/modernize", err.Error())
+		} else if trimmed := strings.TrimSpace(out); trimmed != "" {
+			c.report(".", 0, "tools/modernize", "suggested modernization fixes:\n"+trimmed)
 		}
 	}
 	if spec := resolveToolSpec(c.opts.GCISpec, c.opts.AllTools, defaultGCISpec); spec != "" {

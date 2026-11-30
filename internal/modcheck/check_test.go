@@ -363,3 +363,665 @@ func TestExcludeDirTraversalAndReservedScaffoldName(t *testing.T) {
 		t.Fatalf("expected nested parent dir creation to succeed: %v", err)
 	}
 }
+
+func TestStdlibOnlyAndForbidTransitiveImport(t *testing.T) {
+	ws := t.TempDir()
+	writeFiles(t, ws, map[string]string{
+		"ext/go.mod": "module example.invalid/ext\n\ngo 1.27.4\n",
+		"ext/ext.go": "package ext\nfunc Ping() string { return \"ok\" }\n",
+
+		// Pure runtime library whose only external dependency is test-only.
+		"clean/go.mod": "module example.invalid/clean\n\ngo 1.27.4\n\nrequire example.invalid/ext v0.0.0\n\nreplace example.invalid/ext => ../ext\n",
+		"clean/clean.go": `package clean
+
+func Greet(name string) string { return "hi " + name }
+`,
+		"clean/clean_test.go": `package clean_test
+
+import (
+	"testing"
+
+	"example.invalid/clean"
+	"example.invalid/ext"
+)
+
+func TestGreet(t *testing.T) {
+	if clean.Greet(ext.Ping()) == "" {
+		t.Fatal("empty")
+	}
+}
+`,
+
+		// Module with transitive non-stdlib dep and transitive net/http import.
+		"dirty/go.mod": "module example.invalid/dirty\n\ngo 1.27.4\n\nrequire example.invalid/ext v0.0.0\n\nreplace example.invalid/ext => ../ext\n",
+		"dirty/root.go": `package dirty
+
+import "example.invalid/dirty/internal/mid"
+
+func Run() string { return mid.Call() }
+`,
+		"dirty/internal/mid/mid.go": `package mid
+
+import (
+	"net/http"
+
+	"example.invalid/ext"
+)
+
+func Call() string {
+	_ = http.MethodGet
+	return ext.Ping()
+}
+`,
+	})
+
+	// Test-only external dep must NOT trigger --stdlib-only.
+	cleanRes, err := Check(Options{
+		Dir:            filepath.Join(ws, "clean"),
+		Level:          LevelRelaxed,
+		StdlibOnly:     true,
+		SkipStandalone: true,
+	})
+	if err != nil {
+		t.Fatalf("Check(clean): %v", err)
+	}
+	if strings.Contains(strings.Join(cleanRes.Problems, "\n"), "[deps/stdlib-only]") {
+		t.Fatalf("test-only dep should not trigger [deps/stdlib-only], got:\n%s", strings.Join(cleanRes.Problems, "\n"))
+	}
+
+	// Non-test transitive external dep + forbidden transitive stdlib import.
+	dirtyRes, err := Check(Options{
+		Dir:                     filepath.Join(ws, "dirty"),
+		Level:                   LevelRelaxed,
+		StdlibOnly:              true,
+		ForbidTransitiveImports: []string{"net/http", "example.invalid/ext"},
+		SkipStandalone:          true,
+	})
+	if err != nil {
+		t.Fatalf("Check(dirty): %v", err)
+	}
+	joined := strings.Join(dirtyRes.Problems, "\n")
+	for _, want := range []string{
+		". [deps/stdlib-only] non-stdlib transitive dependency example.invalid/ext (example.invalid/dirty -> example.invalid/dirty/internal/mid -> example.invalid/ext)",
+		"internal/mid [deps/stdlib-only] non-stdlib transitive dependency example.invalid/ext (example.invalid/dirty/internal/mid -> example.invalid/ext)",
+		". [import/forbidden-transitive] transitively imports forbidden package net/http: example.invalid/dirty -> example.invalid/dirty/internal/mid -> net/http",
+		". [import/forbidden-transitive] transitively imports forbidden package example.invalid/ext: example.invalid/dirty -> example.invalid/dirty/internal/mid -> example.invalid/ext",
+		"internal/mid [import/forbidden-transitive] transitively imports forbidden package net/http: example.invalid/dirty/internal/mid -> net/http",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+
+	// Broken unresolved import must return an error instead of silently passing --stdlib-only.
+	brokenDir := filepath.Join(ws, "broken")
+	writeFiles(t, brokenDir, map[string]string{
+		"go.mod":    "module example.invalid/broken\n\ngo 1.27.4\n",
+		"broken.go": "package broken\nimport _ \"example.invalid/doesnotexist\"\n",
+	})
+	if _, err := Check(Options{
+		Dir:            brokenDir,
+		Level:          LevelRelaxed,
+		StdlibOnly:     true,
+		SkipStandalone: true,
+	}); err == nil {
+		t.Fatal("expected error when main-module package has unresolved imports under --stdlib-only")
+	}
+}
+
+func TestForbidSubpkgOnlyDeps(t *testing.T) {
+	ws := t.TempDir()
+	writeFiles(t, ws, map[string]string{
+		"extroot/go.mod":     "module example.invalid/extroot\n\ngo 1.27.4\n",
+		"extroot/extroot.go": "package extroot\nfunc V() int { return 1 }\n",
+
+		"extsub/go.mod":    "module example.invalid/extsub\n\ngo 1.27.4\n",
+		"extsub/extsub.go": "package extsub\nfunc V() int { return 2 }\n",
+
+		"extshared/go.mod":       "module example.invalid/extshared\n\ngo 1.27.4\n",
+		"extshared/extshared.go": "package extshared\nfunc V() int { return 3 }\n",
+
+		"extint/go.mod":    "module example.invalid/extint\n\ngo 1.27.4\n",
+		"extint/extint.go": "package extint\nfunc V() int { return 4 }\n",
+
+		"exttest/go.mod":     "module example.invalid/exttest\n\ngo 1.27.4\n",
+		"exttest/exttest.go": "package exttest\nfunc V() int { return 5 }\n",
+
+		"mod/go.mod": `module example.invalid/mod
+
+go 1.27.4
+
+require (
+	example.invalid/extint v0.0.0
+	example.invalid/extroot v0.0.0
+	example.invalid/extshared v0.0.0
+	example.invalid/extsub v0.0.0
+	example.invalid/exttest v0.0.0
+)
+
+replace (
+	example.invalid/extint => ../extint
+	example.invalid/extroot => ../extroot
+	example.invalid/extshared => ../extshared
+	example.invalid/extsub => ../extsub
+	example.invalid/exttest => ../exttest
+)
+`,
+		"mod/root.go": `package mod
+
+import "example.invalid/extroot"
+
+func Root() int { return extroot.V() }
+`,
+		"mod/root_test.go": `package mod_test
+
+import (
+	"testing"
+
+	"example.invalid/exttest"
+)
+
+func TestRoot(t *testing.T) { _ = exttest.V() }
+`,
+		// Single peripheral subpackage subtree: MUST be flagged.
+		"mod/adapters/extra/extra.go": `package extra
+
+import "example.invalid/extsub"
+
+func Run() int { return extsub.V() }
+`,
+		"mod/adapters/extra/sub/sub.go": `package sub
+
+import "example.invalid/mod/adapters/extra"
+
+func Run() int { return extra.Run() }
+`,
+		// Example main binary using the peripheral subpackage must NOT mask [mod/subpkg-only-dep].
+		"mod/example/extra/main.go": `package main
+
+import (
+	"example.invalid/extsub"
+	"example.invalid/mod/adapters/extra"
+)
+
+func main() { _, _ = extra.Run(), extsub.V() }
+`,
+		// Shared across two independent subpackages: MUST NOT be flagged.
+		"mod/sub1/sub1.go": `package sub1
+
+import "example.invalid/extshared"
+
+func V() int { return extshared.V() }
+`,
+		"mod/sub2/sub2.go": `package sub2
+
+import "example.invalid/extshared"
+
+func V() int { return extshared.V() }
+`,
+		// Used under internal/: MUST NOT be flagged.
+		"mod/internal/core/core.go": `package core
+
+import "example.invalid/extint"
+
+func V() int { return extint.V() }
+`,
+
+		// Module with NO root non-test package: MUST NOT be flagged.
+		"noroot/go.mod": "module example.invalid/noroot\n\ngo 1.27.4\n\nrequire example.invalid/extsub v0.0.0\n\nreplace example.invalid/extsub => ../extsub\n",
+		"noroot/adapters/extra/extra.go": `package extra
+
+import "example.invalid/extsub"
+
+func Run() int { return extsub.V() }
+`,
+	})
+
+	res, err := Check(Options{
+		Dir:                  filepath.Join(ws, "mod"),
+		Level:                LevelRelaxed,
+		ForbidSubpkgOnlyDeps: true,
+		SkipStandalone:       true,
+	})
+	if err != nil {
+		t.Fatalf("Check(mod): %v", err)
+	}
+	joined := strings.Join(res.Problems, "\n")
+	want := "go.mod [mod/subpkg-only-dep] direct dependency example.invalid/extsub is not used by root package and is only used under adapters/extra/"
+	if !strings.Contains(joined, want) {
+		t.Fatalf("missing expected subpkg-only dep warning %q in:\n%s", want, joined)
+	}
+	for _, unexpected := range []string{"extroot", "extshared", "extint", "exttest"} {
+		if strings.Contains(joined, "[mod/subpkg-only-dep]") && strings.Contains(joined, "direct dependency example.invalid/"+unexpected) {
+			t.Errorf("unexpected [mod/subpkg-only-dep] for %s in:\n%s", unexpected, joined)
+		}
+	}
+
+	noRootRes, err := Check(Options{
+		Dir:                  filepath.Join(ws, "noroot"),
+		Level:                LevelRelaxed,
+		ForbidSubpkgOnlyDeps: true,
+		SkipStandalone:       true,
+	})
+	if err != nil {
+		t.Fatalf("Check(noroot): %v", err)
+	}
+	if strings.Contains(strings.Join(noRootRes.Problems, "\n"), "[mod/subpkg-only-dep]") {
+		t.Fatalf("module without root package should not trigger [mod/subpkg-only-dep], got:\n%s", strings.Join(noRootRes.Problems, "\n"))
+	}
+}
+
+func TestCheckAPIHygiene(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.invalid/hygiene\n\ngo 1.27.4\n",
+		"internal/inner/inner.go": `package inner
+
+import "errors"
+
+var (
+	ErrActiveInner = errors.New("active inner")
+	ErrDeadInner   = errors.New("dead inner")
+)
+
+func Check() error { return ErrActiveInner }
+`,
+		"api.go": `package hygiene
+
+import (
+	"errors"
+	"io/fs"
+	"strings"
+	"time"
+
+	"example.invalid/hygiene/internal/inner"
+)
+
+var (
+	ErrUsed        = errors.New("used")
+	ErrUnused      = errors.New("unused")
+	ErrOnlyInTest  = errors.New("only in test")
+	ErrNotExist    = fs.ErrNotExist       // external re-export: exempt
+	ErrActiveAlias = inner.ErrActiveInner // internal re-export whose target is used: exempt
+	ErrDeadAlias   = inner.ErrDeadInner   // internal re-export whose target is unused: flagged
+	ErrOtherOS     = errors.New("other os")
+	ErrorCount     = 0 // not an error type
+)
+
+const (
+	DefaultTimeout = 5 * time.Second
+	MaxItems       = 10
+)
+
+type Mode int
+
+type ModeAlias = Mode
+
+const (
+	ModeZero        Mode      = 0 // zero value without iota: exempt
+	ModeActive      Mode      = 1
+	ModeZombie      Mode      = 2
+	ModeDerivedBase Mode      = 10
+	ModeDerivedNext Mode      = ModeDerivedBase + 1 // const RHS must not mark ModeDerivedBase used
+	ModeAliasZombie ModeAlias = 20
+	ModeOtherOS     Mode      = 30
+)
+
+func (m Mode) String() string {
+	switch m {
+	case ModeZero:
+		return "zero"
+	case ModeActive:
+		return "active"
+	case ModeZombie:
+		return "zombie"
+	case ModeDerivedBase:
+		return "base"
+	case ModeDerivedNext:
+		return "next"
+	case ModeAliasZombie:
+		return "alias"
+	case ModeOtherOS:
+		return "otheros"
+	default:
+		return "other"
+	}
+}
+
+type Kind string
+
+const (
+	KindEmpty  Kind = "" // zero string value: exempt
+	KindUsed   Kind = "used"
+	KindZombie Kind = "zombie"
+)
+
+func (k Kind) String() string {
+	switch k {
+	case KindEmpty:
+		return ""
+	case KindUsed:
+		return "used"
+	case KindZombie:
+		return "zombie"
+	default:
+		return ""
+	}
+}
+
+// Pure wire/DTO enum: zero constants referenced in module production code -> exempt.
+type WireOp string
+
+const (
+	WireOpPing WireOp = "ping"
+	WireOpPong WireOp = "pong"
+)
+
+func MustLoad(paths ...string) (string, error) {
+	if len(paths) == 0 {
+		_ = inner.Check()
+		return "", ErrUsed
+	}
+	_ = ModeActive
+	_ = KindUsed
+	return strings.Join(paths, ","), nil
+}
+
+// Redundant alias forwarding identical variadic params verbatim.
+func MustBuild(paths ...string) (string, error) {
+	return MustLoad(paths...)
+}
+
+// OldMustBuild builds config.
+//
+// Deprecated: use MustLoad instead.
+func OldMustBuild(paths ...string) (string, error) {
+	return MustLoad(paths...)
+}
+
+// Void redundant alias.
+func ClearAll(limit int) {
+	_ = limit
+}
+
+func ResetAll(limit int) {
+	ClearAll(limit)
+}
+
+// Generic redundant alias (inferred) vs non-redundant swapped type args.
+func Identity[A, B any](a A, b B) (A, B) { return a, b }
+
+func IdentityDup[A, B any](a A, b B) (A, B) { return Identity(a, b) }
+
+func SwapPair[A, B any](a A, b B) (B, A) { return Identity[B, A](b, a) }
+
+// Legitimate non-redundant wrappers (must NOT be flagged).
+func LoadDefault() (string, error) {
+	return MustLoad("default")
+}
+
+func LoadOne(path string) (string, error) {
+	return MustLoad(path)
+}
+
+func WrapHelper(v int) int {
+	return privateHelper(v)
+}
+
+func TrimExternal(s string) string {
+	return strings.TrimSpace(s)
+}
+
+func privateHelper(v int) int { return v + 1 }
+`,
+		"platform_other.go": `//go:build ignore
+
+package hygiene
+
+func otherPlatform() (Mode, error) {
+	return ModeOtherOS, ErrOtherOS
+}
+`,
+		"api_test.go": `package hygiene_test
+
+import (
+	"testing"
+
+	"example.invalid/hygiene"
+)
+
+func TestAPI(t *testing.T) {
+	_ = hygiene.ErrOnlyInTest
+	_ = hygiene.ModeZombie
+	_ = hygiene.KindZombie
+}
+`,
+	})
+
+	res, err := Check(Options{
+		Dir:             dir,
+		Level:           LevelStandard,
+		CheckAPIHygiene: true,
+		SkipStandalone:  true,
+	})
+	if err != nil {
+		t.Fatalf("Check(hygiene): %v", err)
+	}
+	joined := strings.Join(res.Problems, "\n")
+	for _, want := range []string{
+		"[api/unused-sentinel] exported sentinel error ErrUnused",
+		"[api/unused-sentinel] exported sentinel error ErrOnlyInTest",
+		"[api/unused-sentinel] exported sentinel error ErrDeadInner",
+		"[api/unused-sentinel] exported sentinel error ErrDeadAlias",
+		"[api/unused-sentinel] exported enum constant ModeZombie (Mode)",
+		"[api/unused-sentinel] exported enum constant ModeDerivedBase (Mode)",
+		"[api/unused-sentinel] exported enum constant ModeDerivedNext (Mode)",
+		"[api/unused-sentinel] exported enum constant ModeAliasZombie (Mode)",
+		"[api/unused-sentinel] exported enum constant KindZombie (Kind)",
+		"[api/redundant-alias] exported function MustBuild is a redundant alias of MustLoad",
+		"[api/redundant-alias] exported function ResetAll is a redundant alias of ClearAll",
+		"[api/redundant-alias] exported function IdentityDup is a redundant alias of Identity",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+	for _, unexpected := range []string{
+		"ErrUsed",
+		"ErrNotExist",
+		"ErrActiveInner",
+		"ErrActiveAlias",
+		"ErrOtherOS",
+		"ErrorCount",
+		"DefaultTimeout",
+		"MaxItems",
+		"ModeZero",
+		"ModeActive",
+		"ModeOtherOS",
+		"KindEmpty",
+		"KindUsed",
+		"WireOpPing",
+		"WireOpPong",
+		"OldMustBuild",
+		"SwapPair",
+		"LoadDefault",
+		"LoadOne",
+		"WrapHelper",
+		"TrimExternal",
+	} {
+		if strings.Contains(joined, unexpected) {
+			t.Errorf("unexpected report mentioning %q in:\n%s", unexpected, joined)
+		}
+	}
+}
+
+func TestCheckAPIHygieneCrossPackageConstReexports(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.invalid/reexp\n\ngo 1.27.4\n",
+		"model/errors.go": `package model
+
+type Error string
+
+const (
+	InvalidCursor Error = "invalid_cursor"
+	Zombie        Error = "zombie"
+)
+`,
+		"catalog/catalog.go": `package catalog
+
+import "example.invalid/reexp/model"
+
+const (
+	InvalidCursor = model.InvalidCursor
+	Zombie        = model.Zombie
+)
+
+func Validate(cursor string) model.Error {
+	if cursor == "" {
+		return InvalidCursor
+	}
+	return ""
+}
+`,
+		"derived/derived.go": `package derived
+
+type Mode int
+
+const (
+	ModeUsed Mode = 1
+	ModeA    Mode = 10
+	ModeB    Mode = ModeA + 1
+)
+
+func Active() Mode { return ModeUsed }
+`,
+	})
+
+	res, err := Check(Options{
+		Dir:             dir,
+		Level:           LevelStandard,
+		CheckAPIHygiene: true,
+		SkipStandalone:  true,
+	})
+	if err != nil {
+		t.Fatalf("Check(reexp): %v", err)
+	}
+	joined := strings.Join(res.Problems, "\n")
+	for _, want := range []string{
+		"model/errors.go:7 [api/unused-sentinel] exported enum constant Zombie (Error)",
+		"derived/derived.go:7 [api/unused-sentinel] exported enum constant ModeA (Mode)",
+		"derived/derived.go:8 [api/unused-sentinel] exported enum constant ModeB (Mode)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+	for _, unexpected := range []string{"InvalidCursor", "ModeUsed"} {
+		if strings.Contains(joined, unexpected) {
+			t.Errorf("unexpected report mentioning %q in:\n%s", unexpected, joined)
+		}
+	}
+}
+
+func TestDiscoverModules(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod":                    "module example.invalid/root\n\ngo 1.27.4\n",
+		"services/b/go.mod":         "module example.invalid/b\n\ngo 1.27.4\n",
+		"libs/a/go.mod":             "module example.invalid/a\n\ngo 1.27.4\n",
+		".git/nested/go.mod":        "module example.invalid/git\n\ngo 1.27.4\n",
+		"vendor/dep/go.mod":         "module example.invalid/vendor\n\ngo 1.27.4\n",
+		"testdata/fixture/go.mod":   "module example.invalid/testdata\n\ngo 1.27.4\n",
+		".module-check.1234/go.mod": "module example.invalid/hidden\n\ngo 1.27.4\n",
+		".hidden/sub/go.mod":        "module example.invalid/hidden2\n\ngo 1.27.4\n",
+	})
+
+	got, err := DiscoverModules([]string{root, filepath.Join(root, "libs/a")})
+	if err != nil {
+		t.Fatalf("DiscoverModules: %v", err)
+	}
+	want := []string{
+		filepath.Clean(root),
+		filepath.Join(root, "libs", "a"),
+		filepath.Join(root, "services", "b"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("DiscoverModules got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d]=%q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Symlinked root directory must be traversed cleanly.
+	linkParent := t.TempDir()
+	symlinkRoot := filepath.Join(linkParent, "repo-link")
+	if err := os.Symlink(root, symlinkRoot); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+	gotSym, err := DiscoverModules([]string{symlinkRoot})
+	if err != nil {
+		t.Fatalf("DiscoverModules(symlink): %v", err)
+	}
+	wantSym := []string{
+		symlinkRoot,
+		filepath.Join(symlinkRoot, "libs", "a"),
+		filepath.Join(symlinkRoot, "services", "b"),
+	}
+	if len(gotSym) != len(wantSym) {
+		t.Fatalf("DiscoverModules(symlink) got %v, want %v", gotSym, wantSym)
+	}
+	for i := range wantSym {
+		if gotSym[i] != wantSym[i] {
+			t.Errorf("gotSym[%d]=%q, want %q", i, gotSym[i], wantSym[i])
+		}
+	}
+
+	if _, err := DiscoverModules([]string{t.TempDir()}); err == nil {
+		t.Fatal("expected error when no go.mod files are found")
+	}
+}
+
+func TestModernizeCheck(t *testing.T) {
+	cleanDir := t.TempDir()
+	writeFiles(t, cleanDir, map[string]string{
+		"go.mod": "module example.invalid/modern\n\ngo 1.27.4\n",
+		"lib.go": "package modern\n\nfunc Identity(v any) any { return v }\n",
+	})
+	cleanRes, err := Check(Options{
+		Dir:            cleanDir,
+		Level:          LevelStandard,
+		Modernize:      true,
+		SkipStandalone: true,
+	})
+	if err != nil {
+		t.Fatalf("Check(clean modernize): %v", err)
+	}
+	if len(cleanRes.Problems) != 0 {
+		t.Fatalf("expected clean modernize pass, got:\n%s", strings.Join(cleanRes.Problems, "\n"))
+	}
+
+	legacyDir := t.TempDir()
+	writeFiles(t, legacyDir, map[string]string{
+		"go.mod": "module example.invalid/legacy\n\ngo 1.27.4\n",
+		"lib.go": `package legacy
+
+func Identity(v interface{}) interface{} { return v }
+`,
+	})
+	legacyRes, err := Check(Options{
+		Dir:            legacyDir,
+		Level:          LevelStandard,
+		Modernize:      true,
+		SkipStandalone: true,
+	})
+	if err != nil {
+		t.Fatalf("Check(legacy modernize): %v", err)
+	}
+	joined := strings.Join(legacyRes.Problems, "\n")
+	if !strings.Contains(joined, "[tools/modernize]") {
+		t.Fatalf("expected [tools/modernize] for interface{}, got:\n%s", joined)
+	}
+}
