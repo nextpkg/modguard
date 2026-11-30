@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,17 +21,25 @@ type listModule struct {
 	Dir  string `json:"Dir"`
 }
 
+type listError struct {
+	Pos string `json:"Pos"`
+	Err string `json:"Err"`
+}
+
 type listPackage struct {
-	Dir        string      `json:"Dir"`
-	ImportPath string      `json:"ImportPath"`
-	Name       string      `json:"Name"`
-	Standard   bool        `json:"Standard"`
-	Match      []string    `json:"Match"`
-	GoFiles    []string    `json:"GoFiles"`
-	CgoFiles   []string    `json:"CgoFiles"`
-	Imports    []string    `json:"Imports"`
-	Deps       []string    `json:"Deps"`
-	Module     *listModule `json:"Module"`
+	Dir        string       `json:"Dir"`
+	ImportPath string       `json:"ImportPath"`
+	Name       string       `json:"Name"`
+	Standard   bool         `json:"Standard"`
+	Incomplete bool         `json:"Incomplete"`
+	Error      *listError   `json:"Error"`
+	DepsErrors []*listError `json:"DepsErrors"`
+	Match      []string     `json:"Match"`
+	GoFiles    []string     `json:"GoFiles"`
+	CgoFiles   []string     `json:"CgoFiles"`
+	Imports    []string     `json:"Imports"`
+	Deps       []string     `json:"Deps"`
+	Module     *listModule  `json:"Module"`
 }
 
 func (p *listPackage) hasNonTestFiles() bool {
@@ -84,7 +93,19 @@ func (c *checker) checkDependencyRules(mf *modfile.File) error {
 
 	var modPkgs []*listPackage
 	for _, p := range graph {
-		if p.isMainModule(c.modPath) && p.hasNonTestFiles() {
+		if !p.isMainModule(c.modPath) {
+			continue
+		}
+		if p.Error != nil {
+			return fmt.Errorf("load package %s: %s", p.ImportPath, p.Error.Err)
+		}
+		if p.Incomplete {
+			if len(p.DepsErrors) > 0 {
+				return fmt.Errorf("incomplete dependency graph for %s: %s", p.ImportPath, p.DepsErrors[0].Err)
+			}
+			return fmt.Errorf("incomplete dependency graph for %s", p.ImportPath)
+		}
+		if p.hasNonTestFiles() {
 			modPkgs = append(modPkgs, p)
 		}
 	}
@@ -162,6 +183,9 @@ func bfsExternalEntries(startPath string, graph map[string]*listPackage, modPath
 			nextChain := append(slices.Clone(cur.chain), imp)
 			if isExternalPackage(imp, graph, modPath) {
 				found = append(found, nextChain)
+				continue
+			}
+			if depPkg, ok := graph[imp]; ok && depPkg.Standard {
 				continue
 			}
 			queue = append(queue, node{path: imp, chain: nextChain})
@@ -347,12 +371,20 @@ func DiscoverModules(roots []string) ([]string, error) {
 
 	for _, root := range roots {
 		cleanRoot := filepath.Clean(root)
-		err := filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		walkRoot := cleanRoot
+		if info, err := os.Lstat(cleanRoot); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(cleanRoot)
+			if err != nil {
+				return nil, fmt.Errorf("discover modules under %s: %w", root, err)
+			}
+			walkRoot = resolved
+		}
+		err := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
-				if path != cleanRoot {
+				if path != walkRoot {
 					name := d.Name()
 					if name == ".git" || name == "vendor" || name == "testdata" || name == "node_modules" || strings.HasPrefix(name, ".") {
 						return filepath.SkipDir
@@ -364,6 +396,16 @@ func DiscoverModules(roots []string) ([]string, error) {
 				return nil
 			}
 			modDir := filepath.Dir(path)
+			displayDir := filepath.Clean(modDir)
+			if walkRoot != cleanRoot {
+				if rel, err := filepath.Rel(walkRoot, modDir); err == nil {
+					if rel == "." {
+						displayDir = cleanRoot
+					} else {
+						displayDir = filepath.Join(cleanRoot, rel)
+					}
+				}
+			}
 			absDir, err := filepath.Abs(modDir)
 			if err != nil {
 				return err
@@ -373,7 +415,7 @@ func DiscoverModules(roots []string) ([]string, error) {
 			}
 			if !seen[absDir] {
 				seen[absDir] = true
-				discovered = append(discovered, filepath.Clean(modDir))
+				discovered = append(discovered, displayDir)
 			}
 			return nil
 		})

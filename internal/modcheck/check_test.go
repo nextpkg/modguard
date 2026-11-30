@@ -452,6 +452,21 @@ func Call() string {
 			t.Errorf("missing %q in:\n%s", want, joined)
 		}
 	}
+
+	// Broken unresolved import must return an error instead of silently passing --stdlib-only.
+	brokenDir := filepath.Join(ws, "broken")
+	writeFiles(t, brokenDir, map[string]string{
+		"go.mod":    "module example.invalid/broken\n\ngo 1.27.4\n",
+		"broken.go": "package broken\nimport _ \"example.invalid/doesnotexist\"\n",
+	})
+	if _, err := Check(Options{
+		Dir:            brokenDir,
+		Level:          LevelRelaxed,
+		StdlibOnly:     true,
+		SkipStandalone: true,
+	}); err == nil {
+		t.Fatal("expected error when main-module package has unresolved imports under --stdlib-only")
+	}
 }
 
 func TestForbidSubpkgOnlyDeps(t *testing.T) {
@@ -600,19 +615,37 @@ func TestCheckAPIHygiene(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"go.mod": "module example.invalid/hygiene\n\ngo 1.27.4\n",
+		"internal/inner/inner.go": `package inner
+
+import "errors"
+
+var (
+	ErrActiveInner = errors.New("active inner")
+	ErrDeadInner   = errors.New("dead inner")
+)
+
+func Check() error { return ErrActiveInner }
+`,
 		"api.go": `package hygiene
 
 import (
 	"errors"
+	"io/fs"
 	"strings"
 	"time"
+
+	"example.invalid/hygiene/internal/inner"
 )
 
 var (
-	ErrUsed       = errors.New("used")
-	ErrUnused     = errors.New("unused")
-	ErrOnlyInTest = errors.New("only in test")
-	ErrorCount    = 0 // not an error type
+	ErrUsed        = errors.New("used")
+	ErrUnused      = errors.New("unused")
+	ErrOnlyInTest  = errors.New("only in test")
+	ErrNotExist    = fs.ErrNotExist       // external re-export: exempt
+	ErrActiveAlias = inner.ErrActiveInner // internal re-export whose target is used: exempt
+	ErrDeadAlias   = inner.ErrDeadInner   // internal re-export whose target is unused: flagged
+	ErrOtherOS     = errors.New("other os")
+	ErrorCount     = 0 // not an error type
 )
 
 const (
@@ -622,20 +655,34 @@ const (
 
 type Mode int
 
+type ModeAlias = Mode
+
 const (
-	ModeUnknown Mode = iota
-	ModeActive
-	ModeZombie
+	ModeZero        Mode      = 0 // zero value without iota: exempt
+	ModeActive      Mode      = 1
+	ModeZombie      Mode      = 2
+	ModeDerivedBase Mode      = 10
+	ModeDerivedNext Mode      = ModeDerivedBase + 1 // const RHS must not mark ModeDerivedBase used
+	ModeAliasZombie ModeAlias = 20
+	ModeOtherOS     Mode      = 30
 )
 
 func (m Mode) String() string {
 	switch m {
-	case ModeUnknown:
-		return "unknown"
+	case ModeZero:
+		return "zero"
 	case ModeActive:
 		return "active"
 	case ModeZombie:
 		return "zombie"
+	case ModeDerivedBase:
+		return "base"
+	case ModeDerivedNext:
+		return "next"
+	case ModeAliasZombie:
+		return "alias"
+	case ModeOtherOS:
+		return "otheros"
 	default:
 		return "other"
 	}
@@ -644,12 +691,15 @@ func (m Mode) String() string {
 type Kind string
 
 const (
+	KindEmpty  Kind = "" // zero string value: exempt
 	KindUsed   Kind = "used"
 	KindZombie Kind = "zombie"
 )
 
 func (k Kind) String() string {
 	switch k {
+	case KindEmpty:
+		return ""
 	case KindUsed:
 		return "used"
 	case KindZombie:
@@ -659,8 +709,17 @@ func (k Kind) String() string {
 	}
 }
 
+// Pure wire/DTO enum: zero constants referenced in module production code -> exempt.
+type WireOp string
+
+const (
+	WireOpPing WireOp = "ping"
+	WireOpPong WireOp = "pong"
+)
+
 func MustLoad(paths ...string) (string, error) {
 	if len(paths) == 0 {
+		_ = inner.Check()
 		return "", ErrUsed
 	}
 	_ = ModeActive
@@ -673,6 +732,13 @@ func MustBuild(paths ...string) (string, error) {
 	return MustLoad(paths...)
 }
 
+// OldMustBuild builds config.
+//
+// Deprecated: use MustLoad instead.
+func OldMustBuild(paths ...string) (string, error) {
+	return MustLoad(paths...)
+}
+
 // Void redundant alias.
 func ClearAll(limit int) {
 	_ = limit
@@ -681,6 +747,13 @@ func ClearAll(limit int) {
 func ResetAll(limit int) {
 	ClearAll(limit)
 }
+
+// Generic redundant alias (inferred) vs non-redundant swapped type args.
+func Identity[A, B any](a A, b B) (A, B) { return a, b }
+
+func IdentityDup[A, B any](a A, b B) (A, B) { return Identity(a, b) }
+
+func SwapPair[A, B any](a A, b B) (B, A) { return Identity[B, A](b, a) }
 
 // Legitimate non-redundant wrappers (must NOT be flagged).
 func LoadDefault() (string, error) {
@@ -700,6 +773,14 @@ func TrimExternal(s string) string {
 }
 
 func privateHelper(v int) int { return v + 1 }
+`,
+		"platform_other.go": `//go:build ignore
+
+package hygiene
+
+func otherPlatform() (Mode, error) {
+	return ModeOtherOS, ErrOtherOS
+}
 `,
 		"api_test.go": `package hygiene_test
 
@@ -730,10 +811,16 @@ func TestAPI(t *testing.T) {
 	for _, want := range []string{
 		"[api/unused-sentinel] exported sentinel error ErrUnused",
 		"[api/unused-sentinel] exported sentinel error ErrOnlyInTest",
+		"[api/unused-sentinel] exported sentinel error ErrDeadInner",
+		"[api/unused-sentinel] exported sentinel error ErrDeadAlias",
 		"[api/unused-sentinel] exported enum constant ModeZombie (Mode)",
+		"[api/unused-sentinel] exported enum constant ModeDerivedBase (Mode)",
+		"[api/unused-sentinel] exported enum constant ModeDerivedNext (Mode)",
+		"[api/unused-sentinel] exported enum constant ModeAliasZombie (Mode)",
 		"[api/unused-sentinel] exported enum constant KindZombie (Kind)",
 		"[api/redundant-alias] exported function MustBuild is a redundant alias of MustLoad",
 		"[api/redundant-alias] exported function ResetAll is a redundant alias of ClearAll",
+		"[api/redundant-alias] exported function IdentityDup is a redundant alias of Identity",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in:\n%s", want, joined)
@@ -741,12 +828,22 @@ func TestAPI(t *testing.T) {
 	}
 	for _, unexpected := range []string{
 		"ErrUsed",
+		"ErrNotExist",
+		"ErrActiveInner",
+		"ErrActiveAlias",
+		"ErrOtherOS",
 		"ErrorCount",
 		"DefaultTimeout",
 		"MaxItems",
-		"ModeUnknown",
+		"ModeZero",
 		"ModeActive",
+		"ModeOtherOS",
+		"KindEmpty",
 		"KindUsed",
+		"WireOpPing",
+		"WireOpPong",
+		"OldMustBuild",
+		"SwapPair",
 		"LoadDefault",
 		"LoadOne",
 		"WrapHelper",
@@ -786,6 +883,30 @@ func TestDiscoverModules(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("got[%d]=%q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Symlinked root directory must be traversed cleanly.
+	linkParent := t.TempDir()
+	symlinkRoot := filepath.Join(linkParent, "repo-link")
+	if err := os.Symlink(root, symlinkRoot); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+	gotSym, err := DiscoverModules([]string{symlinkRoot})
+	if err != nil {
+		t.Fatalf("DiscoverModules(symlink): %v", err)
+	}
+	wantSym := []string{
+		symlinkRoot,
+		filepath.Join(symlinkRoot, "libs", "a"),
+		filepath.Join(symlinkRoot, "services", "b"),
+	}
+	if len(gotSym) != len(wantSym) {
+		t.Fatalf("DiscoverModules(symlink) got %v, want %v", gotSym, wantSym)
+	}
+	for i := range wantSym {
+		if gotSym[i] != wantSym[i] {
+			t.Errorf("gotSym[%d]=%q, want %q", i, gotSym[i], wantSym[i])
 		}
 	}
 

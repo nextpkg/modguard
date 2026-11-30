@@ -73,9 +73,9 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--allow-internal-in <dirPrefix>` | — | Module-local directory prefix exempted from `api/no-internal-leak` *(repeatable / CSV)* |
 | `--exclude-dir-test <dir:pkgPattern>` | — | Extra out-of-repo standalone test after removing `dir` *(repeatable / CSV)* |
 | `--stdlib-only` | `false` | Forbid non-stdlib transitive dependencies in non-test packages (`[deps/stdlib-only]`; test-only deps in `go.mod` remain allowed) |
-| `--forbid-subpkg-only-deps` | `false` | Forbid direct `go.mod` dependencies unused by root and confined to a single non-root, non-`internal/` subpackage subtree (`[mod/subpkg-only-dep]`) |
-| `--check-api-hygiene` | `false` | Detect unused exported sentinel errors/typed enum constants (`[api/unused-sentinel]`) and redundant exported same-package function aliases (`[api/redundant-alias]`) |
-| `--discover` | `false` | Recursively discover all `go.mod` directories under target dir(s) in deterministic sorted order (skipping `.git`, `vendor`, `testdata`, and hidden dirs) |
+| `--forbid-subpkg-only-deps` | `false` | Forbid direct `go.mod` dependencies unused by root and confined to a single non-root, non-`internal/`, non-`main` subpackage subtree (`[mod/subpkg-only-dep]`) |
+| `--check-api-hygiene` | `false` | Detect unused exported sentinel errors and partial-zombie typed enum constants (`[api/unused-sentinel]`, exempting external re-exports, zero values, `//go:build` ignored-file references, and pure wire enums with zero in-module production uses) plus non-`Deprecated:` redundant same-package exported function aliases (`[api/redundant-alias]`) |
+| `--discover` | `false` | Recursively discover all `go.mod` directories under target dir(s) in deterministic sorted order (skipping `.git`, `vendor`, `testdata`, `node_modules`, and hidden dirs) |
 | `--modernize` | `false` | Run native `GOWORK=off go fix -diff ./...` modernization check (`[tools/modernize]`) |
 | `--skip-standalone` | `false` | Skip out-of-repo standalone export tests at `strict` level |
 | `--with-tools` | `false` | Also run `gofmt` and `go vet` |
@@ -89,10 +89,12 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 
 #### `modguard footprint [flags] [dir]`
 
+Defaults to `CGO_ENABLED=0` unless `CGO_ENABLED` is explicitly set in the caller's environment.
+
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--pkg <pattern>` | `.` | Target package pattern (auto-selects first `./cmd/...` `main` package if root has no non-test Go files) |
-| `--max-mb <float>` | `0` | Optional stripped binary size budget in MiB; exits 1 if exceeded |
+| `--pkg <pattern>` | `.` | Target package pattern (auto-selects first `./cmd/...` `main` package if root has no non-test Go files; non-`main` `internal/` targets are rejected) |
+| `--max-mb <float>` | `0` | Optional stripped binary size budget in MiB (finite number `>= 0`); exits 1 if exceeded |
 | `--top <int>` | `10` | Number of top contributing packages to display from `go tool nm -size` |
 
 #### `modguard new [flags]`

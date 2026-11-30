@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/constant"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"path/filepath"
@@ -30,41 +31,79 @@ func (c *checker) checkAPIHygiene(pkgs []*packages.Package) {
 }
 
 func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
+	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+
 	referenced := make(map[objKey]bool)
-	iotaZero := make(map[objKey]bool)
+	reexportedFrom := make(map[objKey]objKey)
+	ignoredSamePkg := make(map[string]map[string]bool)
+	ignoredSelectorIdents := make(map[string]bool)
 
 	for _, pkg := range pkgs {
 		if pkg.IllTyped || pkg.Types == nil || pkg.TypesInfo == nil {
 			continue
 		}
+		scanIgnoredBuildTagFiles(pkg, ignoredSamePkg, ignoredSelectorIdents)
+
 		for _, file := range pkg.Syntax {
 			for _, decl := range file.Decls {
-				collectIotaZeroConsts(pkg, decl, iotaZero)
-				ignoreEnumType := stringMethodReceiver(pkg, decl)
-				ast.Inspect(decl, func(n ast.Node) bool {
-					ident, ok := n.(*ast.Ident)
-					if !ok {
-						return true
+				switch d := decl.(type) {
+				case *ast.GenDecl:
+					switch d.Tok {
+					case token.CONST:
+						recordConstDeclRefs(pkg, d, referenced)
+					case token.VAR:
+						recordVarDeclRefs(pkg, d, errIface, referenced, reexportedFrom)
+					default:
+						recordDeclRefs(pkg, d, nil, referenced)
 					}
-					obj := pkg.TypesInfo.Uses[ident]
-					if obj == nil {
-						return true
-					}
-					if ignoreEnumType != nil {
-						if cn, ok := obj.(*types.Const); ok && types.Identical(cn.Type(), ignoreEnumType) {
-							return true
-						}
-					}
-					if k, ok := makeObjKey(obj); ok {
-						referenced[k] = true
-					}
-					return true
-				})
+				default:
+					ignoreEnumType := stringMethodReceiver(pkg, decl)
+					recordDeclRefs(pkg, decl, ignoreEnumType, referenced)
+				}
 			}
 		}
 	}
 
-	errIface := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+	isUsedInProd := func(k objKey) bool {
+		if referenced[k] || ignoredSelectorIdents[k.name] {
+			return true
+		}
+		if samePkg := ignoredSamePkg[k.pkgPath]; samePkg != nil && samePkg[k.name] {
+			return true
+		}
+		return false
+	}
+
+	// Track which package-local enum types have at least one constant referenced
+	// in non-test production code. Pure wire/DTO/protocol enums with zero
+	// in-module references are skipped to avoid false positives, while partial
+	// zombie enums (some members produced, others dead) are flagged.
+	enumTypeHasProdUse := make(map[objKey]bool)
+	for _, pkg := range pkgs {
+		if pkg.IllTyped || pkg.Types == nil {
+			continue
+		}
+		scope := pkg.Types.Scope()
+		for _, name := range scope.Names() {
+			cn, ok := scope.Lookup(name).(*types.Const)
+			if !ok {
+				continue
+			}
+			named, ok := localEnumNamedType(cn, pkg.PkgPath)
+			if !ok {
+				continue
+			}
+			k, ok := makeObjKey(cn)
+			if !ok {
+				continue
+			}
+			if isUsedInProd(k) {
+				if tk, ok := makeObjKey(named.Obj()); ok {
+					enumTypeHasProdUse[tk] = true
+				}
+			}
+		}
+	}
 
 	for _, pkg := range pkgs {
 		if pkg.IllTyped || pkg.Types == nil {
@@ -83,25 +122,25 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 			switch sym := obj.(type) {
 			case *types.Var:
 				if strings.HasPrefix(sym.Name(), "Err") && types.Implements(sym.Type(), errIface) {
-					if !referenced[k] {
+					if !isUsedInProd(k) && !isValidReexportedSentinel(k, c.modPath, reexportedFrom, isUsedInProd) {
 						rel, line := objRelPos(c.dir, pkg.Fset, sym.Pos())
 						c.report(rel, line, "api/unused-sentinel",
 							fmt.Sprintf("exported sentinel error %s is never referenced in non-test production code", sym.Name()))
 					}
 				}
 			case *types.Const:
-				named, ok := sym.Type().(*types.Named)
-				if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != pkg.PkgPath {
+				named, ok := localEnumNamedType(sym, pkg.PkgPath)
+				if !ok {
 					continue
 				}
-				basic, ok := named.Underlying().(*types.Basic)
-				if !ok || (basic.Info()&(types.IsInteger|types.IsString)) == 0 {
+				if isZeroEnumConst(sym) {
 					continue
 				}
-				if iotaZero[k] {
+				tk, ok := makeObjKey(named.Obj())
+				if !ok || !enumTypeHasProdUse[tk] {
 					continue
 				}
-				if !referenced[k] {
+				if !isUsedInProd(k) {
 					rel, line := objRelPos(c.dir, pkg.Fset, sym.Pos())
 					c.report(rel, line, "api/unused-sentinel",
 						fmt.Sprintf("exported enum constant %s (%s) is never referenced in non-test production code", sym.Name(), named.Obj().Name()))
@@ -111,49 +150,232 @@ func (c *checker) checkUnusedSentinels(pkgs []*packages.Package) {
 	}
 }
 
-func collectIotaZeroConsts(pkg *packages.Package, decl ast.Decl, out map[objKey]bool) {
-	gd, ok := decl.(*ast.GenDecl)
-	if !ok || gd.Tok != token.CONST {
-		return
+func localEnumNamedType(cn *types.Const, pkgPath string) (*types.Named, bool) {
+	named, ok := types.Unalias(cn.Type()).(*types.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != pkgPath {
+		return nil, false
 	}
-	iotaObj := types.Universe.Lookup("iota")
-	usesIota := false
+	basic, ok := named.Underlying().(*types.Basic)
+	if !ok || (basic.Info()&(types.IsInteger|types.IsString)) == 0 {
+		return nil, false
+	}
+	return named, true
+}
+
+func isZeroEnumConst(cn *types.Const) bool {
+	if cn.Val() == nil {
+		return false
+	}
+	switch cn.Val().Kind() {
+	case constant.Int:
+		return constant.Sign(cn.Val()) == 0
+	case constant.String:
+		return constant.StringVal(cn.Val()) == ""
+	}
+	return false
+}
+
+func isValidReexportedSentinel(start objKey, modPath string, reexportedFrom map[objKey]objKey, isUsed func(objKey) bool) bool {
+	seen := map[objKey]bool{start: true}
+	cur := start
+	for {
+		target, ok := reexportedFrom[cur]
+		if !ok {
+			return false
+		}
+		if !within(target.pkgPath, modPath) {
+			return true
+		}
+		if isUsed(target) {
+			return true
+		}
+		if seen[target] {
+			return false
+		}
+		seen[target] = true
+		cur = target
+	}
+}
+
+func recordDeclRefs(pkg *packages.Package, decl ast.Decl, ignoreEnumType *types.Named, referenced map[objKey]bool) {
+	ast.Inspect(decl, func(n ast.Node) bool {
+		ident, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := pkg.TypesInfo.Uses[ident]
+		if obj == nil {
+			return true
+		}
+		if ignoreEnumType != nil {
+			if cn, ok := obj.(*types.Const); ok && types.Identical(types.Unalias(cn.Type()), ignoreEnumType) {
+				return true
+			}
+		}
+		if k, ok := makeObjKey(obj); ok {
+			referenced[k] = true
+		}
+		return true
+	})
+}
+
+// recordConstDeclRefs records references inside a `const` declaration while
+// excluding same-type enum constant references on the RHS (e.g. `B Mode = A + 1`)
+// so defining derived constants does not falsely count as executable usage.
+func recordConstDeclRefs(pkg *packages.Package, gd *ast.GenDecl, referenced map[objKey]bool) {
 	for _, spec := range gd.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			continue
 		}
-		for _, val := range vs.Values {
+		for i, val := range vs.Values {
+			var lhsType types.Type
+			if i < len(vs.Names) {
+				if def, ok := pkg.TypesInfo.Defs[vs.Names[i]].(*types.Const); ok {
+					lhsType = types.Unalias(def.Type())
+				}
+			}
 			ast.Inspect(val, func(n ast.Node) bool {
 				ident, ok := n.(*ast.Ident)
-				if ok && ident.Name == "iota" && pkg.TypesInfo.Uses[ident] == iotaObj {
-					usesIota = true
-					return false
+				if !ok {
+					return true
 				}
-				return !usesIota
+				obj := pkg.TypesInfo.Uses[ident]
+				if obj == nil {
+					return true
+				}
+				if cn, ok := obj.(*types.Const); ok && lhsType != nil && types.Identical(types.Unalias(cn.Type()), lhsType) {
+					return true
+				}
+				if k, ok := makeObjKey(obj); ok {
+					referenced[k] = true
+				}
+				return true
 			})
 		}
 	}
-	if !usesIota {
-		return
-	}
+}
+
+// recordVarDeclRefs records references inside a `var` declaration and detects
+// direct cross-package sentinel error re-exports (`var ErrX = otherpkg.ErrY`)
+// without counting the re-export RHS itself as executable production usage.
+func recordVarDeclRefs(pkg *packages.Package, gd *ast.GenDecl, errIface *types.Interface, referenced map[objKey]bool, reexportedFrom map[objKey]objKey) {
 	for _, spec := range gd.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			continue
 		}
-		for _, ident := range vs.Names {
-			cn, ok := pkg.TypesInfo.Defs[ident].(*types.Const)
-			if !ok || cn.Val() == nil {
-				continue
+		for i, val := range vs.Values {
+			if i < len(vs.Names) {
+				if lhs, ok := pkg.TypesInfo.Defs[vs.Names[i]].(*types.Var); ok &&
+					lhs.Exported() &&
+					strings.HasPrefix(lhs.Name(), "Err") &&
+					types.Implements(lhs.Type(), errIface) {
+					if sel, ok := val.(*ast.SelectorExpr); ok {
+						if rhsVar, ok := pkg.TypesInfo.Uses[sel.Sel].(*types.Var); ok &&
+							rhsVar.Pkg() != nil &&
+							rhsVar.Pkg().Path() != pkg.PkgPath &&
+							types.Implements(rhsVar.Type(), errIface) {
+							lk, okL := makeObjKey(lhs)
+							rk, okR := makeObjKey(rhsVar)
+							if okL && okR {
+								reexportedFrom[lk] = rk
+								continue
+							}
+						}
+					}
+				}
 			}
-			if cn.Val().Kind() == constant.Int && constant.Sign(cn.Val()) == 0 {
-				if k, ok := makeObjKey(cn); ok {
-					out[k] = true
+			ast.Inspect(val, func(n ast.Node) bool {
+				ident, ok := n.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if obj := pkg.TypesInfo.Uses[ident]; obj != nil {
+					if k, ok := makeObjKey(obj); ok {
+						referenced[k] = true
+					}
+				}
+				return true
+			})
+		}
+	}
+}
+
+// scanIgnoredBuildTagFiles parses non-test .go files excluded by build tags
+// (e.g. //go:build linux on macOS) and collects identifier occurrences in
+// executable code so platform-specific sentinel/enum usage is not flagged.
+func scanIgnoredBuildTagFiles(pkg *packages.Package, samePkg map[string]map[string]bool, selectorIdents map[string]bool) {
+	fset := token.NewFileSet()
+	for _, filename := range pkg.IgnoredFiles {
+		if filepath.Ext(filename) != ".go" || strings.HasSuffix(filename, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filename, nil, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body == nil || isASTStringMethod(d) {
+					continue
+				}
+				collectIgnoredIdents(d.Body, pkg.PkgPath, samePkg, selectorIdents)
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, val := range vs.Values {
+						collectIgnoredIdents(val, pkg.PkgPath, samePkg, selectorIdents)
+					}
 				}
 			}
 		}
 	}
+}
+
+func isASTStringMethod(fn *ast.FuncDecl) bool {
+	if fn.Recv == nil || fn.Name.Name != "String" {
+		return false
+	}
+	if fn.Type.Params != nil && len(fn.Type.Params.List) != 0 {
+		return false
+	}
+	if fn.Type.Results == nil || len(fn.Type.Results.List) != 1 {
+		return false
+	}
+	res := fn.Type.Results.List[0]
+	if len(res.Names) > 1 {
+		return false
+	}
+	id, ok := res.Type.(*ast.Ident)
+	return ok && id.Name == "string"
+}
+
+func collectIgnoredIdents(root ast.Node, pkgPath string, samePkg map[string]map[string]bool, selectorIdents map[string]bool) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.SelectorExpr:
+			if x.Sel != nil {
+				selectorIdents[x.Sel.Name] = true
+			}
+			// Continue inspecting X (e.g. ErrFoo.Error() or nested selectors).
+			collectIgnoredIdents(x.X, pkgPath, samePkg, selectorIdents)
+			return false
+		case *ast.Ident:
+			if samePkg[pkgPath] == nil {
+				samePkg[pkgPath] = make(map[string]bool)
+			}
+			samePkg[pkgPath][x.Name] = true
+		}
+		return true
+	})
 }
 
 // stringMethodReceiver returns the receiver's *types.Named type if decl is a
@@ -179,7 +401,7 @@ func stringMethodReceiver(pkg *packages.Package, decl ast.Decl) *types.Named {
 	if ptr, ok := recvType.(*types.Pointer); ok {
 		recvType = ptr.Elem()
 	}
-	named, _ := recvType.(*types.Named)
+	named, _ := types.Unalias(recvType).(*types.Named)
 	return named
 }
 
@@ -194,11 +416,14 @@ func (c *checker) checkRedundantAliases(pkgs []*packages.Package) {
 				if !ok || fn.Recv != nil || !fn.Name.IsExported() || fn.Body == nil || len(fn.Body.List) != 1 {
 					continue
 				}
+				if isDeprecatedDoc(fn.Doc) {
+					continue
+				}
 				call := extractSingleForwardCall(fn)
 				if call == nil {
 					continue
 				}
-				calleeIdent, typeArgs := splitCalleeExpr(call.Fun)
+				calleeIdent := extractCalleeIdent(call.Fun)
 				if calleeIdent == nil {
 					continue
 				}
@@ -218,7 +443,7 @@ func (c *checker) checkRedundantAliases(pkgs []*packages.Package) {
 				if !types.Identical(fnSig, calleeSig) {
 					continue
 				}
-				if !forwardsIdenticalTypeParams(pkg, fnSig, typeArgs) {
+				if !forwardsIdenticalTypeParams(pkg, fnSig, calleeIdent) {
 					continue
 				}
 				if !forwardsIdenticalParams(pkg, fn, fnSig, call) {
@@ -230,6 +455,18 @@ func (c *checker) checkRedundantAliases(pkgs []*packages.Package) {
 			}
 		}
 	}
+}
+
+func isDeprecatedDoc(doc *ast.CommentGroup) bool {
+	if doc == nil {
+		return false
+	}
+	for line := range strings.SplitSeq(doc.Text(), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "Deprecated:") {
+			return true
+		}
+	}
+	return false
 }
 
 func extractSingleForwardCall(fn *ast.FuncDecl) *ast.CallExpr {
@@ -250,37 +487,31 @@ func extractSingleForwardCall(fn *ast.FuncDecl) *ast.CallExpr {
 	return call
 }
 
-func splitCalleeExpr(fun ast.Expr) (*ast.Ident, []ast.Expr) {
+func extractCalleeIdent(fun ast.Expr) *ast.Ident {
 	switch x := fun.(type) {
 	case *ast.Ident:
-		return x, nil
+		return x
 	case *ast.IndexExpr:
-		if id, ok := x.X.(*ast.Ident); ok {
-			return id, []ast.Expr{x.Index}
-		}
+		id, _ := x.X.(*ast.Ident)
+		return id
 	case *ast.IndexListExpr:
-		if id, ok := x.X.(*ast.Ident); ok {
-			return id, x.Indices
-		}
+		id, _ := x.X.(*ast.Ident)
+		return id
 	}
-	return nil, nil
+	return nil
 }
 
-func forwardsIdenticalTypeParams(pkg *packages.Package, fnSig *types.Signature, typeArgs []ast.Expr) bool {
+func forwardsIdenticalTypeParams(pkg *packages.Package, fnSig *types.Signature, calleeIdent *ast.Ident) bool {
 	tps := fnSig.TypeParams()
 	if tps.Len() == 0 {
-		return len(typeArgs) == 0
-	}
-	if len(typeArgs) == 0 {
-		// Implicit type argument inference is only identical if types match.
 		return true
 	}
-	if len(typeArgs) != tps.Len() {
+	inst, ok := pkg.TypesInfo.Instances[calleeIdent]
+	if !ok || inst.TypeArgs == nil || inst.TypeArgs.Len() != tps.Len() {
 		return false
 	}
-	for i, arg := range typeArgs {
-		id, ok := arg.(*ast.Ident)
-		if !ok || pkg.TypesInfo.Uses[id] != tps.At(i).Obj() {
+	for i := range tps.Len() {
+		if !types.Identical(inst.TypeArgs.At(i), tps.At(i)) {
 			return false
 		}
 	}
