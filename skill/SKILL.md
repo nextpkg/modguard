@@ -30,7 +30,7 @@ modguard skill remove /path/to/repo
 modguard check --level strict ./service-a ./service-b
 
 # Auto-discover and check every module in a monorepo
-modguard check --level strict --discover --check-api-hygiene .
+modguard check --level strict --discover .
 
 # Check a pure library: zero direct env reads, stdlib-only runtime, no heavy IO pull-in, API hygiene, modernize, full lint + security
 modguard check --level strict --forbid-env --stdlib-only \
@@ -81,7 +81,7 @@ Keep Go modules lean, composable, and free of accidental transitive weight:
 - **IO-abstract core**: keep core library root packages focused on pure in-memory data structures, codecs, and interfaces (`io.Reader`, `fs.FS`, injected callbacks) rather than pulling `net/http`, `database/sql`, or disk/network side effects into the root dependency closure. Guard with `--stdlib-only` and `--forbid-transitive-import net/http,database/sql`.
 - **No peripheral adapter pollution in shared `go.mod`**: never add a third-party dependency to a shared module's `go.mod` solely for one optional subpackage/adapter; extract peripheral adapters into their own `go.mod` or drop the dependency. Enforce with `--forbid-subpkg-only-deps` (skips `internal/` and `package main`).
 - **Single-engine principle**: maintain one canonical internal engine rather than duplicating parallel cores or near-identical execution paths across subpackages.
-- **Zero zombie exported sentinels & redundant aliases**: every exported `var Err...` sentinel error (outside external re-exports) and every non-zero member of an in-module-used typed `const` enum must be actively produced or checked in non-test production code, and do not keep un-deprecated redundant exported same-package wrapper aliases that merely forward identical parameters. Enforce with `--check-api-hygiene`.
+- **Zero zombie exported sentinels & redundant aliases**: in self-contained libraries and services, every exported `var Err...` sentinel error (outside external re-exports) and every non-zero member of an in-module-used typed `const` enum must be actively produced or checked in non-test production code, and do not keep un-deprecated redundant exported same-package wrapper aliases that merely forward identical parameters. Enforce with `--check-api-hygiene` (opt-in; **omit** on shared contract, protocol, or SDK interface modules whose exported `Err...` sentinels are meant to be returned by external downstream modules rather than produced inside the module itself).
 - **Continuous modernization & binary budget discipline**: run `--modernize` (native `go fix -diff ./...`) to keep idioms current without extra tooling, and gate library/CLI binary bloat with `modguard footprint --max-mb <budget>` (defaults to `CGO_ENABLED=0 GOOS=linux` for deterministic ELF sizes and true `st_size` symbol attribution; override via `GOOS`/`GOARCH`/`CGO_ENABLED`).
 
 ## Skill Self-Maintenance & Tool Feedback
