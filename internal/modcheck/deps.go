@@ -253,7 +253,7 @@ func (c *checker) checkSubpkgOnlyDeps(mf *modfile.File, modPkgs []*listPackage, 
 		var userRels []string
 		usesInternal := false
 		for _, p := range modPkgs {
-			if p.ImportPath == c.modPath {
+			if p.ImportPath == c.modPath || p.Name == "main" {
 				continue
 			}
 			if !packageUsesModule(p, depMod, graph) {
