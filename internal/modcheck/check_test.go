@@ -521,6 +521,16 @@ import "example.invalid/mod/adapters/extra"
 
 func Run() int { return extra.Run() }
 `,
+		// Example main binary using the peripheral subpackage must NOT mask [mod/subpkg-only-dep].
+		"mod/example/extra/main.go": `package main
+
+import (
+	"example.invalid/extsub"
+	"example.invalid/mod/adapters/extra"
+)
+
+func main() { _, _ = extra.Run(), extsub.V() }
+`,
 		// Shared across two independent subpackages: MUST NOT be flagged.
 		"mod/sub1/sub1.go": `package sub1
 
