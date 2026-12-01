@@ -1,10 +1,16 @@
 package modcheck
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func writeFiles(t *testing.T, root string, files map[string]string) {
@@ -1023,5 +1029,162 @@ func Identity(v interface{}) interface{} { return v }
 	joined := strings.Join(legacyRes.Problems, "\n")
 	if !strings.Contains(joined, "[tools/modernize]") {
 		t.Fatalf("expected [tools/modernize] for interface{}, got:\n%s", joined)
+	}
+}
+
+func TestStandaloneTestArgsFlags(t *testing.T) {
+	if got, want := standaloneTestArgs(false, false, "./..."), []string{"test", "-trimpath", "-mod=readonly", "./..."}; !slices.Equal(got, want) {
+		t.Fatalf("default args = %v, want %v", got, want)
+	}
+	if got, want := standaloneTestArgs(true, false, "./..."), []string{"test", "-trimpath", "-mod=readonly", "-count=1", "./..."}; !slices.Equal(got, want) {
+		t.Fatalf("noTestCache args = %v, want %v", got, want)
+	}
+	if got, want := standaloneTestArgs(false, true, "./internal/..."), []string{"test", "-trimpath", "-mod=readonly", "-vet=off", "./internal/..."}; !slices.Equal(got, want) {
+		t.Fatalf("vetOff args = %v, want %v", got, want)
+	}
+	if got, want := standaloneTestArgs(true, true, "./..."), []string{"test", "-trimpath", "-mod=readonly", "-vet=off", "-count=1", "./..."}; !slices.Equal(got, want) {
+		t.Fatalf("noTestCache+vetOff args = %v, want %v", got, want)
+	}
+}
+
+func TestStandaloneTestCacheAndNoTestCache(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheDir)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	modDir := t.TempDir()
+	writeFiles(t, modDir, map[string]string{
+		"go.mod":            "module example.invalid/cachedmod\n\ngo 1.27.4\n",
+		"testdata/seed.txt": "v1\n",
+		"lib.go":            "package cachedmod\n\nfunc Value() int { return 1 }\n",
+		"lib_test.go": fmt.Sprintf(`package cachedmod
+
+import (
+	"net/http"
+	"os"
+	"testing"
+)
+
+func TestPing(t *testing.T) {
+	t.Log(Value())
+	if _, err := os.ReadFile("testdata/seed.txt"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(%q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+}
+`, srv.URL),
+	})
+
+	// Backdate fixture mtimes so Go's test cache does not reject testdata as "too new".
+	past := time.Now().Add(-time.Minute)
+	_ = filepath.WalkDir(modDir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			_ = os.Chtimes(path, past, past)
+		}
+		return nil
+	})
+
+	// Run 1 (cold): executes the standalone test once.
+	if res, err := Check(Options{Dir: modDir, Level: LevelStrict}); err != nil || len(res.Problems) != 0 {
+		t.Fatalf("run 1 failed: res=%+v err=%v", res, err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("after run 1: hits=%d, want 1", got)
+	}
+
+	// Run 2 (warm, default): hits Go's content-addressed test cache.
+	if res, err := Check(Options{Dir: modDir, Level: LevelStrict}); err != nil || len(res.Problems) != 0 {
+		t.Fatalf("run 2 failed: res=%+v err=%v", res, err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("after warm cached run 2: hits=%d, want 1", got)
+	}
+
+	// Run 3 (--no-test-cache): passes -count=1 and re-executes the test.
+	if res, err := Check(Options{Dir: modDir, Level: LevelStrict, NoTestCache: true}); err != nil || len(res.Problems) != 0 {
+		t.Fatalf("run 3 failed: res=%+v err=%v", res, err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("after --no-test-cache run 3: hits=%d, want 2", got)
+	}
+
+	// Run 4 (source edit): invalidates cache automatically even with caching enabled.
+	writeFiles(t, modDir, map[string]string{
+		"lib.go": "package cachedmod\n\nfunc Value() int { return 2 }\n",
+	})
+	if res, err := Check(Options{Dir: modDir, Level: LevelStrict}); err != nil || len(res.Problems) != 0 {
+		t.Fatalf("run 4 failed: res=%+v err=%v", res, err)
+	}
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("after source edit run 4: hits=%d, want 3", got)
+	}
+}
+
+func TestStandaloneExcludeDirTestSingleAndMulti(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	modDir := t.TempDir()
+	writeFiles(t, modDir, map[string]string{
+		"go.mod":                     "module example.invalid/excl\n\ngo 1.27.4\n",
+		"app/app.go":                 "package app\nfunc Name() string { return \"app\" }\n",
+		"app/app_test.go":            "package app\nimport \"testing\"\nfunc TestApp(t *testing.T) { if Name() != \"app\" { t.Fatal() } }\n",
+		"extra/extra.go":             "package extra\nfunc Tag() string { return \"extra\" }\n",
+		"internal/core/core.go":      "package core\nfunc OK() bool { return true }\n",
+		"internal/core/core_test.go": "package core\nimport \"testing\"\nfunc TestOK(t *testing.T) { if !OK() { t.Fatal() } }\n",
+	})
+
+	// Single --exclude-dir-test reuses staging in-place; running twice proves app/ is cleanly restored on run 2.
+	for run := 1; run <= 2; run++ {
+		res, err := Check(Options{
+			Dir:             modDir,
+			Level:           LevelStrict,
+			ExcludeDirTests: []Pair{{Left: "app", Right: "./internal/..."}},
+		})
+		if err != nil || len(res.Problems) != 0 {
+			t.Fatalf("single exclude run %d failed: res=%+v err=%v", run, res, err)
+		}
+	}
+
+	// Multiple --exclude-dir-test rules run in isolated staging copies.
+	res, err := Check(Options{
+		Dir:   modDir,
+		Level: LevelStrict,
+		ExcludeDirTests: []Pair{
+			{Left: "app", Right: "./internal/..."},
+			{Left: "extra", Right: "./internal/..."},
+		},
+	})
+	if err != nil || len(res.Problems) != 0 {
+		t.Fatalf("multi exclude pass failed: res=%+v err=%v", res, err)
+	}
+
+	// Introduce a coupling from internal/core to extra/: single exclude of app/ still passes,
+	// while multi exclude including extra/ must catch the violation.
+	writeFiles(t, modDir, map[string]string{
+		"internal/core/core.go": "package core\nimport \"example.invalid/excl/extra\"\nfunc OK() bool { return extra.Tag() == \"extra\" }\n",
+	})
+	res, err = Check(Options{
+		Dir:   modDir,
+		Level: LevelStrict,
+		ExcludeDirTests: []Pair{
+			{Left: "app", Right: "./internal/..."},
+			{Left: "extra", Right: "./internal/..."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("multi exclude fail check err: %v", err)
+	}
+	if joined := strings.Join(res.Problems, "\n"); !strings.Contains(joined, "standalone export without extra") {
+		t.Fatalf("expected failure when excluding extra/, got:\n%s", joined)
 	}
 }

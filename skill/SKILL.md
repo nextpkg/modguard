@@ -61,7 +61,7 @@ modguard sdk check ./sdks
 | --- | --- |
 | `relaxed` | No relative imports, no symlinks, no local `replace` in `go.mod`, no imports from sibling/host repo modules (unless allowed via `--allow-import`) |
 | `standard` *(default)* | `relaxed` + no top-level `pkg/`, no generic trash package names (`util`/`common`/`helper`/`misc`/`shared`/`pkg`), lowercase ASCII package names matching directory name, no `init()` side effects in non-`main` packages, no `internal/` leaks in exported APIs |
-| `strict` | `standard` + out-of-repo temp-directory `GOWORK=off go test -mod=readonly -count=1 ./...` verification (including `--exclude-dir-test`) |
+| `strict` | `standard` + out-of-repo `GOWORK=off go test -trimpath -mod=readonly ./...` verification (including `--exclude-dir-test`; pass `--no-test-cache` for `-count=1`) |
 
 ## Semantic Red Lines (Human & Agent Review)
 

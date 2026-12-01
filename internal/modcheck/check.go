@@ -14,12 +14,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/go/packages"
+
+	"github.com/nextpkg/modguard/internal/staging"
 )
 
 // Level controls which built-in rules modguard check enables.
@@ -75,6 +79,7 @@ type Options struct {
 	CheckAPIHygiene         bool
 	Modernize               bool
 	SkipStandalone          bool
+	NoTestCache             bool
 	WithTools               bool
 	AllTools                bool
 	Security                bool
@@ -208,32 +213,63 @@ func Check(opts Options) (Result, error) {
 		return Result{}, err
 	}
 
-	// 4. Transitive dependency and subpackage-only dependency rules.
-	if err := c.checkDependencyRules(mf); err != nil {
-		return Result{}, err
-	}
+	// 4, 5, 6. Run independent read-only analyses concurrently:
+	//   - Transitive & subpackage-only dependency rules (go list)
+	//   - Type-checked public API leak & API hygiene rules (packages.Load)
+	//   - Optional external and native tool checks (--with-tools, --modernize, etc.)
+	needDeps := opts.StdlibOnly || len(opts.ForbidTransitiveImports) > 0 || opts.ForbidSubpkgOnlyDeps
+	needTypes := opts.Level.atLeast(LevelStandard) || opts.CheckAPIHygiene
+	toolTasks := c.externalToolTasks()
 
-	// 5. Type-checked rules: public API internal-type leak check (Standard+) and API hygiene (--check-api-hygiene).
-	if opts.Level.atLeast(LevelStandard) || opts.CheckAPIHygiene {
-		pkgs, err := c.loadModulePackages()
-		if err != nil {
-			return Result{}, err
-		}
-		if opts.Level.atLeast(LevelStandard) {
-			c.checkPublicAPILeaks(pkgs)
-		}
-		if opts.CheckAPIHygiene {
-			c.checkAPIHygiene(pkgs)
-		}
+	var (
+		wg      sync.WaitGroup
+		depsErr error
+		typeErr error
+	)
+	if needDeps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			depsErr = c.checkDependencyRules(mf)
+		}()
 	}
-
-	// 6. Optional external and native tool checks (--with-tools, --modernize, or explicit tool flags).
-	c.runExternalTools()
+	if needTypes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pkgs, err := c.loadModulePackages()
+			if err != nil {
+				typeErr = err
+				return
+			}
+			if opts.Level.atLeast(LevelStandard) {
+				c.checkPublicAPILeaks(pkgs)
+			}
+			if opts.CheckAPIHygiene {
+				c.checkAPIHygiene(pkgs)
+			}
+		}()
+	}
+	for _, task := range toolTasks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			task()
+		}()
+	}
+	wg.Wait()
+	if depsErr != nil {
+		return Result{}, depsErr
+	}
+	if typeErr != nil {
+		return Result{}, typeErr
+	}
 
 	// 7. Strict (or explicit --exclude-dir-test), unless --skip-standalone: out-of-repo standalone export verification.
 	runStandalone := (opts.Level.atLeast(LevelStrict) || len(opts.ExcludeDirTests) > 0) && !opts.SkipStandalone
 	if runStandalone && len(c.problems) == 0 {
-		if err := checkStandaloneModule(dir, repo, modPath, opts.ExcludeDirTests); err != nil {
+		vetAlreadyRan := opts.WithTools || opts.AllTools
+		if err := checkStandaloneModule(dir, repo, modPath, opts.ExcludeDirTests, opts.NoTestCache, vetAlreadyRan); err != nil {
 			c.report(".", 0, "standalone/export", err.Error())
 		}
 	}
@@ -252,6 +288,7 @@ type checker struct {
 	opts        Options
 	allowEnv    map[string]bool
 	forbCall    map[string]bool
+	mu          sync.Mutex
 	problems    []string
 }
 
@@ -260,7 +297,9 @@ func (c *checker) report(rel string, line int, rule, msg string) {
 	if line > 0 {
 		loc = fmt.Sprintf("%s:%d", loc, line)
 	}
+	c.mu.Lock()
 	c.problems = append(c.problems, fmt.Sprintf("%s [%s] %s", loc, rule, msg))
+	c.mu.Unlock()
 }
 
 func (c *checker) checkFile(fset *token.FileSet, rel string, f *ast.File) {
@@ -602,56 +641,74 @@ const (
 	defaultGosecSpec       = "github.com/securego/gosec/v2/cmd/gosec@v2.30.0"
 )
 
-func (c *checker) runExternalTools() {
+func (c *checker) externalToolTasks() []func() {
+	var tasks []func()
 	if c.opts.WithTools || c.opts.AllTools {
-		if out, err := runCmd(c.dir, "gofmt", "-l", "."); err != nil {
-			c.report(".", 0, "tools/gofmt", err.Error())
-		} else if trimmed := strings.TrimSpace(out); trimmed != "" {
-			c.report(".", 0, "tools/gofmt", "unformatted Go files: "+strings.ReplaceAll(trimmed, "\n", ", "))
-		}
-		if _, err := runCmd(c.dir, "go", "vet", "./..."); err != nil {
-			c.report(".", 0, "tools/vet", err.Error())
-		}
+		tasks = append(tasks, func() {
+			if out, err := runCmd(c.dir, "gofmt", "-l", "."); err != nil {
+				c.report(".", 0, "tools/gofmt", err.Error())
+			} else if trimmed := strings.TrimSpace(out); trimmed != "" {
+				c.report(".", 0, "tools/gofmt", "unformatted Go files: "+strings.ReplaceAll(trimmed, "\n", ", "))
+			}
+		})
+		tasks = append(tasks, func() {
+			if _, err := runCmd(c.dir, "go", "vet", "./..."); err != nil {
+				c.report(".", 0, "tools/vet", err.Error())
+			}
+		})
 	}
 	if c.opts.Modernize {
-		if out, err := runCmd(c.dir, "go", "fix", "-diff", "./..."); err != nil {
-			c.report(".", 0, "tools/modernize", err.Error())
-		} else if trimmed := strings.TrimSpace(out); trimmed != "" {
-			c.report(".", 0, "tools/modernize", "suggested modernization fixes:\n"+trimmed)
-		}
+		tasks = append(tasks, func() {
+			if out, err := runCmd(c.dir, "go", "fix", "-diff", "./..."); err != nil {
+				c.report(".", 0, "tools/modernize", err.Error())
+			} else if trimmed := strings.TrimSpace(out); trimmed != "" {
+				c.report(".", 0, "tools/modernize", "suggested modernization fixes:\n"+trimmed)
+			}
+		})
 	}
 	if spec := resolveToolSpec(c.opts.GCISpec, c.opts.AllTools, defaultGCISpec); spec != "" {
-		if out, err := runToolSpec(c.dir, spec,
-			"list", "--skip-generated", "--skip-vendor",
-			"-s", "standard", "-s", "default", "-s", "prefix("+c.modPath+")", ".",
-		); err != nil {
-			c.report(".", 0, "tools/gci", err.Error())
-		} else if trimmed := strings.TrimSpace(out); trimmed != "" {
-			c.report(".", 0, "tools/gci", "ungrouped Go imports: "+strings.ReplaceAll(trimmed, "\n", ", "))
-		}
+		tasks = append(tasks, func() {
+			if out, err := runToolSpec(c.dir, spec,
+				"list", "--skip-generated", "--skip-vendor",
+				"-s", "standard", "-s", "default", "-s", "prefix("+c.modPath+")", ".",
+			); err != nil {
+				c.report(".", 0, "tools/gci", err.Error())
+			} else if trimmed := strings.TrimSpace(out); trimmed != "" {
+				c.report(".", 0, "tools/gci", "ungrouped Go imports: "+strings.ReplaceAll(trimmed, "\n", ", "))
+			}
+		})
 	}
 	if spec := resolveToolSpec(c.opts.StaticcheckSpec, c.opts.AllTools, defaultStaticcheckSpec); spec != "" {
-		if _, err := runToolSpec(c.dir, spec, "-checks=all", "./..."); err != nil {
-			c.report(".", 0, "tools/staticcheck", err.Error())
-		}
+		tasks = append(tasks, func() {
+			if _, err := runToolSpec(c.dir, spec, "-checks=all", "./..."); err != nil {
+				c.report(".", 0, "tools/staticcheck", err.Error())
+			}
+		})
 	}
 	if spec := resolveToolSpec(c.opts.DeadcodeSpec, c.opts.AllTools, defaultDeadcodeSpec); spec != "" {
-		if out, err := runToolSpec(c.dir, spec, "./..."); err != nil {
-			c.report(".", 0, "tools/deadcode", err.Error())
-		} else if trimmed := strings.TrimSpace(out); trimmed != "" {
-			c.report(".", 0, "tools/deadcode", "unreachable functions:\n"+trimmed)
-		}
+		tasks = append(tasks, func() {
+			if out, err := runToolSpec(c.dir, spec, "./..."); err != nil {
+				c.report(".", 0, "tools/deadcode", err.Error())
+			} else if trimmed := strings.TrimSpace(out); trimmed != "" {
+				c.report(".", 0, "tools/deadcode", "unreachable functions:\n"+trimmed)
+			}
+		})
 	}
 	if spec := resolveToolSpec(c.opts.GovulncheckSpec, c.opts.Security, defaultGovulncheckSpec); spec != "" {
-		if _, err := runToolSpec(c.dir, spec, "./..."); err != nil {
-			c.report(".", 0, "security/govulncheck", err.Error())
-		}
+		tasks = append(tasks, func() {
+			if _, err := runToolSpec(c.dir, spec, "./..."); err != nil {
+				c.report(".", 0, "security/govulncheck", err.Error())
+			}
+		})
 	}
 	if spec := resolveToolSpec(c.opts.GosecSpec, c.opts.Security, defaultGosecSpec); spec != "" {
-		if _, err := runToolSpec(c.dir, spec, "-quiet", "-exclude=G104", "./..."); err != nil {
-			c.report(".", 0, "security/gosec", err.Error())
-		}
+		tasks = append(tasks, func() {
+			if _, err := runToolSpec(c.dir, spec, "-quiet", "-exclude=G104", "./..."); err != nil {
+				c.report(".", 0, "security/gosec", err.Error())
+			}
+		})
 	}
+	return tasks
 }
 
 // resolveToolSpec resolves an explicit tool spec or auto-enables it when enabled
@@ -686,85 +743,104 @@ func hasDir(root, name string) bool {
 	return err == nil && info.IsDir()
 }
 
-func checkStandaloneModule(dir, repo, modPath string, excludeTests []Pair) error {
-	tempRoot, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		return err
+var standaloneSkipDirs = map[string]bool{
+	".git":         true,
+	"node_modules": true,
+	"vendor":       true,
+	".deploy":      true,
+	"bin":          true,
+}
+
+func standaloneTestArgs(noTestCache, vetOff bool, pattern string) []string {
+	args := []string{"test", "-trimpath", "-mod=readonly"}
+	if vetOff {
+		args = append(args, "-vet=off")
 	}
-	if rel, err := filepath.Rel(repo, tempRoot); err == nil && (rel == "." || filepath.IsLocal(rel)) {
-		return errors.New("standalone export checks require a temp directory outside the repository")
+	if noTestCache {
+		args = append(args, "-count=1")
 	}
-	tmp, err := os.MkdirTemp("", "modguard-standalone-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-	dest := filepath.Join(tmp, "mod")
-	if err := copyModuleTree(dir, dest); err != nil {
-		return err
-	}
-	if _, err := runCmd(dest, "go", "test", "-mod=readonly", "-count=1", "./..."); err != nil {
-		return fmt.Errorf("standalone export of %s failed: %w", modPath, err)
-	}
-	for _, pair := range excludeTests {
+	return append(args, pattern)
+}
+
+func checkStandaloneModule(dir, repo, modPath string, excludeTests []Pair, noTestCache, vetAlreadyRan bool) error {
+	cleanExcludes := make([]Pair, len(excludeTests))
+	for i, pair := range excludeTests {
 		relDir := filepath.Clean(filepath.FromSlash(pair.Left))
 		if relDir == "." || !filepath.IsLocal(relDir) {
 			return fmt.Errorf("invalid --exclude-dir-test directory %q: must be a relative path inside module", pair.Left)
 		}
-		subTmp, err := os.MkdirTemp("", "modguard-exclude-")
+		cleanExcludes[i] = Pair{Left: relDir, Right: pair.Right}
+	}
+
+	stage, err := staging.Acquire("standalone", dir, repo)
+	if err != nil {
+		return err
+	}
+	defer stage.Close()
+
+	dest := filepath.Join(stage.Path, "mod")
+	syncOpts := staging.SyncOptions{
+		SkipDirs:          standaloneSkipDirs,
+		SkipNestedModules: true,
+	}
+	if err := staging.SyncTree(dir, dest, syncOpts); err != nil {
+		return err
+	}
+	if _, err := runCmd(dest, "go", standaloneTestArgs(noTestCache, vetAlreadyRan, "./...")...); err != nil {
+		return fmt.Errorf("standalone export of %s failed: %w", modPath, err)
+	}
+	if len(cleanExcludes) == 0 {
+		return nil
+	}
+	if len(cleanExcludes) == 1 {
+		relDir := cleanExcludes[0].Left
+		pattern := cleanExcludes[0].Right
+		if err := os.RemoveAll(filepath.Join(dest, relDir)); err != nil {
+			return fmt.Errorf("standalone export without %s (%s) failed: %w", excludeTests[0].Left, pattern, err)
+		}
+		// Full standalone go test ./... above already ran vet on all remaining packages.
+		if _, err := runCmd(dest, "go", standaloneTestArgs(noTestCache, true, pattern)...); err != nil {
+			return fmt.Errorf("standalone export without %s (%s) failed: %w", excludeTests[0].Left, pattern, err)
+		}
+		return nil
+	}
+
+	errs := make([]error, len(cleanExcludes))
+	sem := make(chan struct{}, min(len(cleanExcludes), max(1, runtime.GOMAXPROCS(0))))
+	var wg sync.WaitGroup
+	for i, pair := range cleanExcludes {
+		wg.Add(1)
+		go func(idx int, origLeft, relDir, pattern string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			subStage, err := staging.Acquire("exclude", dir+"\x00"+relDir, repo)
+			if err != nil {
+				errs[idx] = fmt.Errorf("standalone export without %s (%s) failed: %w", origLeft, pattern, err)
+				return
+			}
+			defer subStage.Close()
+
+			subDest := filepath.Join(subStage.Path, "mod")
+			subOpts := syncOpts
+			subOpts.SkipRel = relDir
+			if err := staging.SyncTree(dir, subDest, subOpts); err != nil {
+				errs[idx] = fmt.Errorf("standalone export without %s (%s) failed: %w", origLeft, pattern, err)
+				return
+			}
+			if _, err := runCmd(subDest, "go", standaloneTestArgs(noTestCache, true, pattern)...); err != nil {
+				errs[idx] = fmt.Errorf("standalone export without %s (%s) failed: %w", origLeft, pattern, err)
+			}
+		}(i, excludeTests[i].Left, pair.Left, pair.Right)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return err
-		}
-		subDest := filepath.Join(subTmp, "mod")
-		err = copyModuleTree(dir, subDest)
-		if err == nil {
-			err = os.RemoveAll(filepath.Join(subDest, relDir))
-		}
-		if err == nil {
-			_, err = runCmd(subDest, "go", "test", "-mod=readonly", "-count=1", pair.Right)
-		}
-		os.RemoveAll(subTmp)
-		if err != nil {
-			return fmt.Errorf("standalone export without %s (%s) failed: %w", pair.Left, pair.Right, err)
 		}
 	}
 	return nil
-}
-
-func copyModuleTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", "vendor", ".deploy", "bin":
-				return filepath.SkipDir
-			}
-			if rel != "." {
-				if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
-					return filepath.SkipDir
-				}
-			}
-			return os.MkdirAll(filepath.Join(dst, rel), 0755)
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(dst, rel), data, info.Mode().Perm())
-	})
 }
 
 func discoverSiblingModules(repo, selfDir, selfMod string) ([]string, error) {

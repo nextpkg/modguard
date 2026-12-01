@@ -40,6 +40,16 @@ func TestCLIVersionAndHelp(t *testing.T) {
 	if code := run([]string{"help", "sdk", "bogus"}, &out, &errBuf); code != 2 {
 		t.Fatalf("help sdk bogus exit=%d, want 2", code)
 	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--jobs", "-1"}, &out, &errBuf); code != 2 {
+		t.Fatalf("check --jobs -1 exit=%d, want 2", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"sdk", "check", "--jobs", "-1"}, &out, &errBuf); code != 2 {
+		t.Fatalf("sdk check --jobs -1 exit=%d, want 2", code)
+	}
 }
 
 func TestCLINewAndMultiDirInterleavedCheck(t *testing.T) {
@@ -63,6 +73,8 @@ func TestCLINewAndMultiDirInterleavedCheck(t *testing.T) {
 		"check",
 		alphaDir, betaDir,
 		"--level", "strict",
+		"--jobs", "2",
+		"--no-test-cache",
 		"--allow-env", "LISTEN_ADDR",
 		"--allow-env", "EXTRA_KEY",
 		"--with-tools",
@@ -93,7 +105,7 @@ func TestCLISDKNewAndCheck(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"sdk", "check", "--skip-standalone", sdksDir}, &out, &errBuf)
+	code = run([]string{"sdk", "check", "--skip-standalone", "--jobs", "2", "--no-test-cache", sdksDir}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("sdk check exit=%d stderr=%s", code, errBuf.String())
 	}

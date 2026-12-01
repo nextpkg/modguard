@@ -53,7 +53,7 @@ func fixture(t *testing.T) string {
 
 func TestBothLayoutsWithoutTestFiles(t *testing.T) {
 	root := fixture(t)
-	count, problems, err := check(filepath.Join(root, "sdks"))
+	count, _, problems, err := check(filepath.Join(root, "sdks"))
 	if err != nil || count != 2 || len(problems) != 0 {
 		t.Fatalf("count=%d problems=%v err=%v", count, problems, err)
 	}
@@ -71,7 +71,7 @@ func New(Config) *Client { return &Client{} }
 func (*Client) Read() (string, error) { return "", nil }
 `)
 	writeFixture(t, root, "sdks/single/errors.go", "package single\ntype Issue int\nfunc (*Issue) Error() string { return \"issue\" }\n")
-	if _, problems, err := check(sdks); err != nil || len(problems) != 0 {
+	if _, _, problems, err := check(sdks); err != nil || len(problems) != 0 {
 		t.Fatalf("SDK with built-in results: problems=%v err=%v", problems, err)
 	}
 	writeFixture(t, root, "sdks/single/lookup.go", "package single\ntype Item string\nfunc (*Client) Lookup() Item { return \"\" }\n")
@@ -141,7 +141,7 @@ type Metadata interface { Name() string }
 func Describe() Metadata { return nil }
 func DefaultConfig() Config { return Config{} }
 `)
-	_, problems, err := check(filepath.Join(root, "sdks"))
+	_, _, problems, err := check(filepath.Join(root, "sdks"))
 	if err != nil || len(problems) != 3 {
 		t.Fatalf("problems=%v err=%v", problems, err)
 	}
@@ -173,7 +173,7 @@ type Readable interface { Items() map[string]*hidden }
 
 func verifyProblems(t *testing.T, root string, want ...string) {
 	t.Helper()
-	_, problems, err := check(filepath.Join(root, "sdks"))
+	_, _, problems, err := check(filepath.Join(root, "sdks"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ var Hook func()
 var privateHook func()
 func init(){ privateHook=impl.Forward[int]; Hook=privateHook }
 `)
-	_, problems, err := check(filepath.Join(root, "sdks"))
+	_, _, problems, err := check(filepath.Join(root, "sdks"))
 	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], "Hook re-exports") {
 		t.Fatalf("problems=%v err=%v", problems, err)
 	}
@@ -253,7 +253,7 @@ var Assigned callbacks
 var PrivateState = callbacks{hidden: impl.Forward[int]}
 func init(){Assigned.Login = impl.Forward[int]}
 `)
-	_, problems, err := check(filepath.Join(root, "sdks"))
+	_, _, problems, err := check(filepath.Join(root, "sdks"))
 	all := strings.Join(problems, "\n")
 	if err != nil || len(problems) != 2 || !strings.Contains(all, "Hooks re-exports") || !strings.Contains(all, "Assigned re-exports") {
 		t.Fatalf("problems=%v err=%v", problems, err)
@@ -292,7 +292,7 @@ func New() *Client {return &Client{}}
 type unrelated struct{}
 func (unrelated) Lookup()string{return ""}
 `)
-	_, problems, err := check(filepath.Join(root, "sdks"))
+	_, _, problems, err := check(filepath.Join(root, "sdks"))
 	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], "/spare") || !strings.Contains(problems[0], "does not implement") {
 		t.Fatalf("problems=%v err=%v", problems, err)
 	}
@@ -309,7 +309,7 @@ type WithPointerMethod struct { *embedded }
 func (*WithPointerMethod) Token() string { return "" }
 type WithVisibleField struct { embedded }
 `)
-	_, problems, err := check(filepath.Join(root, "sdks"))
+	_, _, problems, err := check(filepath.Join(root, "sdks"))
 	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], "WithVisibleField exposes internal type") {
 		t.Fatalf("problems=%v err=%v", problems, err)
 	}
@@ -331,7 +331,7 @@ func TestCheckPackageNames(t *testing.T) {
 	} {
 		writeFixture(t, dir, name, "package "+pkg+"\n")
 	}
-	if _, problems, err := check(dir); err != nil || len(problems) > 0 {
+	if _, _, problems, err := check(dir); err != nil || len(problems) > 0 {
 		t.Fatalf("valid packages returned %v, %v", problems, err)
 	}
 	// cmd/ is forbidden inside an SDK collection.

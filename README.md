@@ -20,7 +20,7 @@ go run github.com/nextpkg/modguard/cmd/modguard@v0.3.2 check --level strict .
 
 Standard Go tools (`gofmt`, `go vet`, `staticcheck`, `deadcode`, `govulncheck`, `gosec`) check **file- and function-level** quality. `modguard` fills the **module- and architecture-level** gap with zero config files:
 
-- **True module independence**: blocks local `replace` directives, relative imports, symlinks, and accidental cross-module imports inside monorepos; at `strict` level, copies the module into an out-of-repo temp directory and runs `GOWORK=off go test -mod=readonly -count=1 ./...`.
+- **True module independence**: blocks local `replace` directives, relative imports, symlinks, and accidental cross-module imports inside monorepos; at `strict` level, mirrors the module into a locked out-of-repo staging directory and runs `GOWORK=off go test -trimpath -mod=readonly ./...` (leveraging Go's content-addressed test cache by default; pass `--no-test-cache` for `-count=1`).
 - **Package hygiene**: blocks redundant top-level `pkg/` directories, generic trash package names (`util`, `utils`, `common`, `helper`, `helpers`, `misc`, `shared`, `pkg`), non-idiomatic package names, package/directory mismatches, and `init()` side effects (`os.Getenv`, `net.Dial`, `http.Get`, `sql.Open`) in non-`main` packages.
 - **API encapsulation & hygiene**: uses `go/types` to catch exported types, functions, fields, generics, and interfaces leaking `internal/` types, plus `--check-api-hygiene` to catch unused exported sentinel errors/enum constants and redundant same-package exported function aliases.
 - **Transitive dependency & bloat guards**: enforce zero-dependency non-test packages (`--stdlib-only`), forbid transitive imports with shortest-chain diagnostics (`--forbid-transitive-import`), catch peripheral subpackage dependencies polluting a shared `go.mod` (`--forbid-subpkg-only-deps`), auto-discover every module in a monorepo (`--discover`), and enforce binary size budgets with `modguard footprint`.
@@ -49,7 +49,7 @@ modguard help [command]                   Show help for modguard or a subcommand
 | --- | --- |
 | `relaxed` | No relative imports, no symlinks, no local `replace` in `go.mod`, no imports from sibling/host repo modules (unless in `--allow-import`) |
 | `standard` *(default)* | `relaxed` + no top-level `pkg/`, no trash package names, idiomatic lowercase package names matching directory name, no `init()` side effects in non-`main` packages, no `internal/` leaks in exported APIs |
-| `strict` | `standard` + out-of-repo temp-dir `GOWORK=off go test -mod=readonly -count=1 ./...` verification (skip with `--skip-standalone`) |
+| `strict` | `standard` + out-of-repo `GOWORK=off go test -trimpath -mod=readonly ./...` verification (skip with `--skip-standalone`; bypass test cache with `--no-test-cache`) |
 
 Explicit CLI flags (`--forbid-layer`, `--only-import-in`, `--forbid-call`, `--allow-env`, `--forbid-env`, etc.) are always enforced whenever passed, regardless of `--level`. All list/rule flags accept both repeated flags (`--allow-env A --allow-env B`) and comma-separated values (`--allow-env A,B`), and flags may appear before or after directory arguments.
 
@@ -78,6 +78,8 @@ Run `modguard help <command>` (or `modguard <command> -h`) for full CLI usage.
 | `--discover` | `false` | Recursively discover all `go.mod` directories under target dir(s) in deterministic sorted order (skipping `.git`, `vendor`, `testdata`, `node_modules`, and hidden dirs) |
 | `--modernize` | `false` | Run native `GOWORK=off go fix -diff ./...` modernization check (`[tools/modernize]`) |
 | `--skip-standalone` | `false` | Skip out-of-repo standalone export tests at `strict` level |
+| `--no-test-cache` | `false` | Disable Go test cache (`-count=1`) during standalone export tests |
+| `--jobs <int>` | `0` (`GOMAXPROCS`) | Maximum concurrent module checks when checking multiple directories |
 | `--with-tools` | `false` | Also run `gofmt` and `go vet` |
 | `--all-tools` | `false` | Run `gofmt`, `go vet`, `gci`, `staticcheck`, and `deadcode` using verified pinned versions |
 | `--security` | `false` | Run `govulncheck` and `gosec` using verified pinned versions |
@@ -113,6 +115,8 @@ Defaults to `CGO_ENABLED=0` and `GOOS=linux` (ELF) when unset, producing determi
 | Command | Flag | Default | Description |
 | --- | --- | --- | --- |
 | `sdk check` | `--skip-standalone` | `false` | Skip out-of-repo standalone SDK and consumer tests |
+| `sdk check` | `--no-test-cache` | `false` | Disable Go test cache (`-count=1`) during standalone SDK unit tests (instrumented consumer coverage tests always run uncached) |
+| `sdk check` | `--jobs <int>` | `0` (`GOMAXPROCS`) | Maximum concurrent standalone SDK checks |
 | `sdk new` | `--kind <multi\|single>` | `multi` | SDK kind |
 | `sdk new` | `--name <name>` | — | New SDK package name |
 | `sdk new` | `--op <Method>` | — | Exported capability method name |

@@ -8,14 +8,55 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/mod/modfile"
+
+	"github.com/nextpkg/modguard/internal/staging"
 )
+
+type hostLockFiles struct {
+	modRaw  []byte
+	modTime time.Time
+	sumRaw  []byte
+	sumTime time.Time
+}
+
+func readHostLockFiles(root string) (hostLockFiles, error) {
+	modPath := filepath.Join(root, "go.mod")
+	modRaw, err := os.ReadFile(modPath)
+	if err != nil {
+		return hostLockFiles{}, err
+	}
+	var modTime time.Time
+	if info, err := os.Stat(modPath); err == nil {
+		modTime = info.ModTime()
+	}
+	sumPath := filepath.Join(root, "go.sum")
+	sumRaw, err := os.ReadFile(sumPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return hostLockFiles{}, err
+	}
+	var sumTime time.Time
+	if len(sumRaw) != 0 {
+		if info, err := os.Stat(sumPath); err == nil {
+			sumTime = info.ModTime()
+		}
+	}
+	return hostLockFiles{
+		modRaw:  modRaw,
+		modTime: modTime,
+		sumRaw:  sumRaw,
+		sumTime: sumTime,
+	}, nil
+}
 
 // Run each SDK with only its own sources and the external module versions used
 // by its packages and tests. A local replace or workspace cannot supply code.
-func checkStandaloneSDKs(dir string, stdout io.Writer) error {
+func checkStandaloneSDKs(dir string, host sdkModule, noTestCache bool, jobs int, stdout io.Writer) error {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
@@ -28,16 +69,20 @@ func checkStandaloneSDKs(dir string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	host, err := loadSDKModule(dir)
+	var sdkNames []string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		sdkNames = append(sdkNames, entry.Name())
+	}
+	if len(sdkNames) == 0 {
+		return nil
+	}
+
+	hostFiles, err := readHostLockFiles(host.root)
 	if err != nil {
 		return err
-	}
-	tempRoot, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		return err
-	}
-	if rel, err := filepath.Rel(repositoryRoot(host.root), tempRoot); err == nil && (rel == "." || filepath.IsLocal(rel)) {
-		return errors.New("standalone checks need a temporary directory outside the repository")
 	}
 	target, err := runGo(dir, "env", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH")
 	if err != nil {
@@ -51,37 +96,52 @@ func checkStandaloneSDKs(dir string, stdout io.Writer) error {
 	if cross {
 		fmt.Fprintf(stdout, "modguard sdk check: %s/%s target, compile and link only (host %s/%s)\n", platform[0], platform[1], platform[2], platform[3])
 	}
-	var failures []error
-	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		name := entry.Name()
-		if err := standaloneSDK(filepath.Join(dir, name), host, cross); err != nil {
-			failures = append(failures, fmt.Errorf("%s [standalone] %w", name, err))
-		}
+
+	repoRoot := repositoryRoot(host.root)
+	workers := jobs
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
 	}
+	workers = min(len(sdkNames), max(1, workers))
+
+	failures := make([]error, len(sdkNames))
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, name := range sdkNames {
+		wg.Add(1)
+		go func(idx int, sdkName string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := standaloneSDK(filepath.Join(dir, sdkName), host, hostFiles, repoRoot, cross, noTestCache); err != nil {
+				failures[idx] = fmt.Errorf("%s [standalone] %w", sdkName, err)
+			}
+		}(i, name)
+	}
+	wg.Wait()
 	return errors.Join(failures...)
 }
 
-func standaloneSDK(src string, host sdkModule, cross bool) error {
+var sdkKeepFiles = map[string]bool{
+	"go.mod": true,
+	"go.sum": true,
+}
+
+func standaloneSDK(src string, host sdkModule, hostFiles hostLockFiles, repoRoot string, cross, noTestCache bool) error {
 	module := host.importPath + "/" + filepath.Base(src)
-	tmp, err := os.MkdirTemp("", "modguard-sdk-")
+	stage, err := staging.Acquire("sdk", src, repoRoot)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
-	dest := filepath.Join(tmp, "sdk")
-	if err := os.CopyFS(dest, os.DirFS(src)); err != nil {
+	defer stage.Close()
+
+	dest := filepath.Join(stage.Path, "sdk")
+	if err := staging.SyncTree(src, dest, staging.SyncOptions{Keep: sdkKeepFiles}); err != nil {
 		return err
 	}
 	// Preserve the shared lockfile exactly. Give the copied directory its
 	// original import path, without adding a dependency on the host checkout.
-	raw, err := os.ReadFile(filepath.Join(host.root, "go.mod"))
-	if err != nil {
-		return err
-	}
-	manifest, err := modfile.Parse("go.mod", raw, nil)
+	manifest, err := modfile.Parse("go.mod", hostFiles.modRaw, nil)
 	if err != nil {
 		return err
 	}
@@ -97,27 +157,34 @@ func standaloneSDK(src string, host sdkModule, cross bool) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dest, "go.mod"), lock, 0600); err != nil {
+	if err := staging.WriteFileIfChanged(filepath.Join(dest, "go.mod"), lock, 0600, hostFiles.modTime); err != nil {
 		return err
 	}
-	sum, err := os.ReadFile(filepath.Join(host.root, "go.sum"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if len(sum) != 0 {
-		if err := os.WriteFile(filepath.Join(dest, "go.sum"), sum, 0600); err != nil {
+	if len(hostFiles.sumRaw) != 0 {
+		if err := staging.WriteFileIfChanged(filepath.Join(dest, "go.sum"), hostFiles.sumRaw, 0600, hostFiles.sumTime); err != nil {
 			return err
 		}
+	} else {
+		_ = os.Remove(filepath.Join(dest, "go.sum"))
 	}
-	consumer := filepath.Join(tmp, "consumer")
-	if err := os.Mkdir(consumer, 0700); err != nil {
+
+	consumer := filepath.Join(stage.Path, "consumer")
+	if err := os.MkdirAll(consumer, 0700); err != nil {
 		return err
 	}
-	probe, err := os.ReadFile(filepath.Join(dest, "testdata", "consumer_test.go"))
+	if err := cleanConsumerDir(consumer); err != nil {
+		return err
+	}
+	probePath := filepath.Join(dest, "testdata", "consumer_test.go")
+	probe, err := os.ReadFile(probePath)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(consumer, "consumer_test.go"), probe, 0600); err != nil {
+	var probeTime time.Time
+	if info, err := os.Stat(probePath); err == nil {
+		probeTime = info.ModTime()
+	}
+	if err := staging.WriteFileIfChanged(filepath.Join(consumer, "consumer_test.go"), probe, 0600, probeTime); err != nil {
 		return err
 	}
 	var caller modfile.File
@@ -144,34 +211,55 @@ func standaloneSDK(src string, host sdkModule, cross bool) error {
 	if err := os.WriteFile(filepath.Join(consumer, "go.mod"), callerMod, 0600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(consumer, "go.sum"), sum, 0600); err != nil {
-		return err
+	if len(hostFiles.sumRaw) != 0 {
+		if err := staging.WriteFileIfChanged(filepath.Join(consumer, "go.sum"), hostFiles.sumRaw, 0600, hostFiles.sumTime); err != nil {
+			return err
+		}
+	} else {
+		_ = os.Remove(filepath.Join(consumer, "go.sum"))
 	}
-	args := []string{"test", "-mod=readonly", "-count=1"}
-	if cross {
-		args = append(args, "-c", "-o", os.DevNull)
-	}
-	if _, err = runGo(dest, append(args, "./...")...); err != nil {
-		return err
-	}
-	// Resolve only the consumer build, including its tests. Tidy would also
-	// resolve the tests of third-party suppliers outside the consumer build.
-	if _, err := runGo(consumer, "list", "-mod=mod", "-deps", "-test", "."); err != nil {
-		return err
+
+	sdkArgs := []string{"test", "-trimpath", "-mod=readonly"}
+	if noTestCache {
+		sdkArgs = append(sdkArgs, "-count=1")
 	}
 	if cross {
-		_, err := runGo(consumer, append(args, ".")...)
+		sdkArgs = append(sdkArgs, "-c", "-o", os.DevNull)
+	}
+	if _, err = runGo(dest, append(sdkArgs, "./...")...); err != nil {
 		return err
 	}
-	evidence := filepath.Join(tmp, "operations")
-	if err := os.Mkdir(evidence, 0700); err != nil {
+
+	if cross {
+		// Resolve only the consumer build, including its tests. Tidy would also
+		// resolve the tests of third-party suppliers outside the consumer build.
+		if _, err := runGo(consumer, "list", "-mod=mod", "-deps", "-test", "."); err != nil {
+			return err
+		}
+		_, err := runGo(consumer, append(sdkArgs, ".")...)
 		return err
 	}
+
+	evidence := filepath.Join(stage.Path, "operations")
+	if err := os.RemoveAll(evidence); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(evidence, 0700); err != nil {
+		return err
+	}
+	profile := filepath.Join(stage.Path, "consumer.cover")
+	_ = os.Remove(profile)
+
 	if err := instrumentConsumer(consumer, module, evidence); err != nil {
 		return err
 	}
-	profile := filepath.Join(tmp, "consumer.cover")
-	output, err := runGo(consumer, append(args, "-json", "-coverpkg="+module+"/...", "-coverprofile="+profile, ".")...)
+	// Always pass -count=1 to the instrumented consumer coverage test so
+	// runtime operation evidence and coverage profiles are freshly generated.
+	consumerArgs := []string{
+		"test", "-trimpath", "-mod=readonly", "-count=1",
+		"-json", "-coverpkg=" + module + "/...", "-coverprofile=" + profile, ".",
+	}
+	output, err := runGo(consumer, consumerArgs...)
 	if err != nil {
 		return err
 	}
@@ -188,6 +276,23 @@ func standaloneSDK(src string, host sdkModule, cross bool) error {
 			return checkConsumerCoverage(dest, module, profile, evidence)
 		}
 	}
+}
+
+func cleanConsumerDir(consumer string) error {
+	entries, err := os.ReadDir(consumer)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "consumer_test.go", "go.mod", "go.sum":
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(consumer, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runGo(dir string, args ...string) (string, error) {

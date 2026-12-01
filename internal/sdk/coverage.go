@@ -22,8 +22,11 @@ import (
 // include methods invoked by package initialization, constructors, or fmt.
 func instrumentConsumer(consumer, module, evidence string) error {
 	cfg := &packages.Config{
-		Dir: consumer, Tests: true, Mode: packages.LoadSyntax,
-		Env: append(os.Environ(), "GOWORK=off"),
+		Dir:        consumer,
+		Tests:      true,
+		Mode:       packages.LoadSyntax,
+		Env:        append(os.Environ(), "GOWORK=off"),
+		BuildFlags: []string{"-mod=mod"},
 	}
 	pkgs, err := packages.Load(cfg, ".")
 	if err != nil {
