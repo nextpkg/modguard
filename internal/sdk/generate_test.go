@@ -20,7 +20,7 @@ func TestGeneratedSDKsPassCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	count, problems, err := check(dir)
+	count, _, problems, err := check(dir)
 	if err != nil || len(problems) != 0 || count != 6 {
 		t.Fatalf("count=%d problems=%v err=%v", count, problems, err)
 	}

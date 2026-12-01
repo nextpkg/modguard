@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"github.com/nextpkg/modguard"
 	"github.com/nextpkg/modguard/internal/modcheck"
@@ -197,6 +199,8 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	discover := fs.Bool("discover", false, "recursively discover all go.mod directories under target dir(s) (skips .git, vendor, testdata, node_modules, hidden dirs)")
 	modernize := fs.Bool("modernize", false, "run native go fix -diff ./... modernization check")
 	skipStandalone := fs.Bool("skip-standalone", false, "skip out-of-repo standalone export tests at strict level")
+	noTestCache := fs.Bool("no-test-cache", false, "disable Go test cache (-count=1) during standalone export tests")
+	jobs := fs.Int("jobs", 0, "maximum concurrent module checks (default: GOMAXPROCS)")
 	withTools := fs.Bool("with-tools", false, "also run gofmt and go vet")
 	allTools := fs.Bool("all-tools", false, "run gofmt, go vet, gci, staticcheck, and deadcode using verified pinned versions")
 	security := fs.Bool("security", false, "run govulncheck and gosec using verified pinned versions")
@@ -226,6 +230,9 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return usageError{fmt.Sprintf("invalid --exclude-dir-test: %v", err)}
 	}
+	if *jobs < 0 {
+		return usageError{fmt.Sprintf("invalid --jobs %d: must be >= 0", *jobs)}
+	}
 	if len(dirs) == 0 {
 		dirs = []string{"."}
 	}
@@ -236,9 +243,8 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	var failed []string
-	for _, dir := range dirs {
-		opts := modcheck.Options{
+	makeOpts := func(dir string) modcheck.Options {
+		return modcheck.Options{
 			Dir:                     dir,
 			Level:                   level,
 			AllowImports:            allowImport,
@@ -256,6 +262,7 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 			CheckAPIHygiene:         *checkAPIHygiene,
 			Modernize:               *modernize,
 			SkipStandalone:          *skipStandalone,
+			NoTestCache:             *noTestCache,
 			WithTools:               *withTools,
 			AllTools:                *allTools,
 			Security:                *security,
@@ -265,10 +272,38 @@ func runCheck(args []string, stdout, stderr io.Writer) error {
 			GovulncheckSpec:         strings.TrimSpace(*govulncheck),
 			GosecSpec:               strings.TrimSpace(*gosec),
 		}
-		result, err := modcheck.Check(opts)
-		if err != nil {
-			return err
+	}
+
+	results := make([]modcheck.Result, len(dirs))
+	errs := make([]error, len(dirs))
+	if len(dirs) == 1 {
+		results[0], errs[0] = modcheck.Check(makeOpts(dirs[0]))
+	} else {
+		workers := *jobs
+		if workers <= 0 {
+			workers = runtime.GOMAXPROCS(0)
 		}
+		workers = min(len(dirs), max(1, workers))
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i, dir := range dirs {
+			wg.Add(1)
+			go func(idx int, target string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				results[idx], errs[idx] = modcheck.Check(makeOpts(target))
+			}(i, dir)
+		}
+		wg.Wait()
+	}
+
+	var failed []string
+	for i, dir := range dirs {
+		if errs[i] != nil {
+			return errs[i]
+		}
+		result := results[i]
 		for _, p := range result.Problems {
 			if len(dirs) > 1 {
 				fmt.Fprintf(stderr, "%s: %s\n", dir, p)
@@ -398,9 +433,14 @@ func runSDKCheck(args []string, stdout, stderr io.Writer) error {
 	}
 
 	skipStandalone := fs.Bool("skip-standalone", false, "skip out-of-repo standalone SDK and consumer tests")
+	noTestCache := fs.Bool("no-test-cache", false, "disable Go test cache (-count=1) during standalone SDK unit tests")
+	jobs := fs.Int("jobs", 0, "maximum concurrent standalone SDK checks (default: GOMAXPROCS)")
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
+	}
+	if *jobs < 0 {
+		return usageError{fmt.Sprintf("invalid --jobs %d: must be >= 0", *jobs)}
 	}
 	if len(pos) > 1 {
 		return usageError{fmt.Sprintf("expected at most one SDK directory, got %d arguments", len(pos))}
@@ -409,7 +449,14 @@ func runSDKCheck(args []string, stdout, stderr io.Writer) error {
 	if len(pos) == 1 {
 		dir = pos[0]
 	}
-	return sdk.Check(dir, !*skipStandalone, stdout, stderr)
+	return sdk.Check(sdk.CheckOptions{
+		Dir:           dir,
+		RunStandalone: !*skipStandalone,
+		NoTestCache:   *noTestCache,
+		Jobs:          *jobs,
+		Stdout:        stdout,
+		Stderr:        stderr,
+	})
 }
 
 func runSDKNew(args []string, stdout, stderr io.Writer) error {
