@@ -47,9 +47,13 @@ func (d *Dir) Close() error {
 // inside repoRoot, or is currently locked by another process, Acquire falls back
 // to a fresh os.MkdirTemp directory outside repoRoot.
 func Acquire(namespace, key, repoRoot string) (*Dir, error) {
-	resolvedRepo, err := resolvePath(repoRoot)
-	if err != nil {
-		resolvedRepo = filepath.Clean(repoRoot)
+	var resolvedRepo string
+	if repoRoot != "" {
+		var err error
+		resolvedRepo, err = resolvePath(repoRoot)
+		if err != nil {
+			resolvedRepo = filepath.Clean(repoRoot)
+		}
 	}
 
 	if d, ok := tryAcquirePersistent(namespace, key, resolvedRepo); ok {
@@ -82,27 +86,34 @@ func tryAcquirePersistent(namespace, key, resolvedRepo string) (*Dir, bool) {
 	if err != nil || isInsideDir(resolvedCache, resolvedRepo) {
 		return nil, false
 	}
-
-	sum := sha256.Sum256([]byte(key))
-	id := hex.EncodeToString(sum[:8]) // 16 hex chars
-	base := filepath.Join(resolvedCache, "modguard", namespace)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	resolvedBase, err := resolvePath(filepath.Join(resolvedCache, "modguard", namespace))
+	if err != nil || isInsideDir(resolvedBase, resolvedRepo) {
 		return nil, false
 	}
 
-	lockPath := filepath.Join(base, id+".lock")
+	sum := sha256.Sum256([]byte(key))
+	id := hex.EncodeToString(sum[:8]) // 16 hex chars
+	resolvedDir, err := resolvePath(filepath.Join(resolvedBase, id))
+	if err != nil || isInsideDir(resolvedDir, resolvedRepo) {
+		return nil, false
+	}
+
+	if err := os.MkdirAll(resolvedBase, 0o700); err != nil {
+		return nil, false
+	}
+
+	lockPath := filepath.Join(resolvedBase, id+".lock")
 	lockFile, locked, err := tryLockFile(lockPath)
 	if err != nil || !locked {
 		return nil, false
 	}
 
-	dirPath := filepath.Join(base, id)
-	if err := os.MkdirAll(dirPath, 0755); err != nil {
+	if err := os.MkdirAll(resolvedDir, 0o700); err != nil {
 		_ = unlockFile(lockFile)
 		return nil, false
 	}
 	return &Dir{
-		Path:       dirPath,
+		Path:       resolvedDir,
 		persistent: true,
 		lockFile:   lockFile,
 	}, true
@@ -174,7 +185,7 @@ type SyncOptions struct {
 // source modification time via os.Chtimes. Any stale file, symlink, or directory
 // in dst not present in src (and not listed in opts.Keep) is removed.
 func SyncTree(src, dst string, opts SyncOptions) error {
-	if err := os.MkdirAll(dst, 0755); err != nil {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
 	skipRel := ""
@@ -184,9 +195,17 @@ func SyncTree(src, dst string, opts SyncOptions) error {
 
 	expected := map[string]bool{".": true}
 	for k := range opts.Keep {
-		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(k)))
-		for p := clean; p != "." && p != ""; p = filepath.ToSlash(filepath.Dir(p)) {
+		clean := filepath.Clean(filepath.FromSlash(k))
+		if clean == "." || !filepath.IsLocal(clean) {
+			continue
+		}
+		for p := filepath.ToSlash(clean); p != "." && p != ""; {
 			expected[p] = true
+			next := filepath.ToSlash(filepath.Dir(p))
+			if next == p {
+				break
+			}
+			p = next
 		}
 	}
 
@@ -223,9 +242,9 @@ func SyncTree(src, dst string, opts SyncOptions) error {
 					return err
 				}
 			}
-			return os.MkdirAll(dstDir, 0755)
+			return os.MkdirAll(dstDir, 0o700)
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		expected[slashRel] = true
@@ -278,6 +297,8 @@ func SyncTree(src, dst string, opts SyncOptions) error {
 // path's modification time is set to mtime so Go's test cache treats unchanged
 // inputs as stable rather than newly created.
 func WriteFileIfChanged(path string, data []byte, perm fs.FileMode, mtime time.Time) error {
+	var existed bool
+	var existingPerm fs.FileMode
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode().IsRegular() && info.Size() == int64(len(data)) {
 			if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
@@ -290,17 +311,31 @@ func WriteFileIfChanged(path string, data []byte, perm fs.FileMode, mtime time.T
 			}
 		}
 		// Remove conflicting directory, symlink, or read-only regular file before writing.
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0200 == 0 {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o200 == 0 {
 			if err := os.RemoveAll(path); err != nil {
 				return err
 			}
+		} else {
+			existed = true
+			existingPerm = info.Mode().Perm()
 		}
 	}
-	if err := os.WriteFile(path, data, perm); err != nil {
+	writePerm := perm
+	needsChmod := existed && existingPerm != perm
+	if perm&0o200 == 0 {
+		writePerm = 0o600
+		needsChmod = true
+	}
+	if err := os.WriteFile(path, data, writePerm); err != nil {
 		return err
 	}
 	if !mtime.IsZero() {
 		_ = os.Chtimes(path, mtime, mtime)
+	}
+	if needsChmod {
+		if err := os.Chmod(path, perm); err != nil {
+			return err
+		}
 	}
 	return nil
 }
